@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.svg" alt="Dibs logo" width="160"></p>
+
 # Dibs 🥤
 
 A lightweight C++ [MCP](https://modelcontextprotocol.io) (Model Context Protocol) server for Termux and Linux.
