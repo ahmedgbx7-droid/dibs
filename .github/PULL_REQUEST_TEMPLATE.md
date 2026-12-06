@@ -5,7 +5,6 @@
 ## How I tested it
 
 - [ ] `cmake` build succeeds
-- [ ] `bash scripts/smoke-test.sh build` passes
 - [ ] Tested on: <!-- Termux / Linux distro -->
 
 ## Checklist
