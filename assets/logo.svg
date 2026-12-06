@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Dibs logo">
+  <defs>
+    <clipPath id="cupShape"><path d="M156 172 H356 L328 440 Q326 456 310 456 H202 Q186 456 184 440 Z"/></clipPath>
+  </defs>
+  <rect width="512" height="512" fill="#D97757"/>
+
+  <!-- straw -->
+  <path d="M256 166 L296 78 L350 78" fill="none" stroke="#141413" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- cup -->
+  <path d="M156 172 H356 L328 440 Q326 456 310 456 H202 Q186 456 184 440 Z" fill="#FAF9F5"/>
+  <rect x="120" y="238" width="272" height="136" fill="#D9382C" clip-path="url(#cupShape)"/>
+  <!-- lid -->
+  <rect x="140" y="140" width="232" height="38" rx="19" fill="#FAF9F5"/>
+  <!-- terminal prompt -->
+  <path d="M209 279 L243 306 L209 333" fill="none" stroke="#141413" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M261 337 H303" fill="none" stroke="#141413" stroke-width="20" stroke-linecap="round"/>
+</svg>
