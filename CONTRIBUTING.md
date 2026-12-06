@@ -2,15 +2,12 @@
 
 Thanks for your interest! Dibs aims to stay small, fast and dependency-light.
 
-## Build and test
+## Build
 
 ```bash
 mkdir build && cd build
 cmake .. -DCMAKE_BUILD_TYPE=Release && make
-cd .. && bash scripts/smoke-test.sh build
 ```
-
-The smoke test starts a throwaway server and checks that a wrong token gets `401` and that the tools are listed. CI runs the same steps on every push and pull request.
 
 ## Guidelines
 
