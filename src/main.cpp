@@ -21,9 +21,27 @@
 #include <sys/wait.h>
 #include <random>
 #include <cstring>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <mutex>
+#include <iomanip>
+#include <deque>
+#include <termios.h>
+#include <map>
+#include <ctime>
+#include <cerrno>
+#include <atomic>
+#include <limits>
+#include <fnmatch.h>
 
 using json = nlohmann::json;
 namespace fs = std::filesystem;
+
+static constexpr const char* DIBS_VERSION = "1.3.5";
+
+// ============================================================================
+// Extensions
+// ============================================================================
 
 struct Extension {
     std::string name;
@@ -36,10 +54,7 @@ static std::vector<Extension> loaded_extensions;
 
 static std::string shell_quote(const std::string& value) {
     std::string out = "'";
-    for (char c : value) {
-        if (c == '\'') out += "'\\''";
-        else out += c;
-    }
+    for (char c : value) { if (c == '\'') out += "'\\''"; else out += c; }
     out += "'";
     return out;
 }
@@ -54,16 +69,12 @@ static bool valid_tool_name(const std::string& name) {
 static void auto_compile_extensions(const fs::path& dir) {
     const char* compiler_env = std::getenv("DIBS_CXX");
     const std::string compiler = (compiler_env && *compiler_env) ? compiler_env : "clang++";
-
     std::error_code ec;
     for (const auto& entry : fs::directory_iterator(dir, ec)) {
         if (ec) continue;
         if (!entry.is_regular_file() || entry.path().extension() != ".cpp") continue;
-
         const fs::path cpp_path = entry.path();
-        fs::path so_path = cpp_path;
-        so_path.replace_extension(".so");
-
+        fs::path so_path = cpp_path; so_path.replace_extension(".so");
         bool needs_build = !fs::exists(so_path);
         if (!needs_build) {
             const auto cpp_time = fs::last_write_time(cpp_path, ec);
@@ -74,20 +85,14 @@ static void auto_compile_extensions(const fs::path& dir) {
                 else needs_build = cpp_time > so_time;
             }
         }
-
         if (!needs_build) {
-            std::cerr << "[Dibs] Extension is up to date: " << cpp_path.filename().string() << std::endl;
+            std::cerr << "[Dibs] Extension up to date: " << cpp_path.filename().string() << std::endl;
             continue;
         }
-
-        fs::path temp_so = so_path;
-        temp_so += ".tmp";
-
-        std::cerr << "[Dibs] Compiling extension: " << cpp_path.filename().string() << "..." << std::endl;
-
+        fs::path temp_so = so_path; temp_so += ".tmp";
+        std::cerr << "[Dibs] Compiling: " << cpp_path.filename().string() << "..." << std::endl;
         const std::string command = shell_quote(compiler) + " -std=c++17 -shared -fPIC -O2 " +
                                     shell_quote(cpp_path.string()) + " -o " + shell_quote(temp_so.string()) + " 2>&1";
-
         const int status = std::system(command.c_str());
         if (status == 0 && fs::exists(temp_so)) {
             fs::rename(temp_so, so_path, ec);
@@ -95,12 +100,8 @@ static void auto_compile_extensions(const fs::path& dir) {
                 ec.clear(); fs::remove(so_path, ec); ec.clear();
                 fs::rename(temp_so, so_path, ec);
             }
-            if (ec) {
-                std::cerr << "[Dibs] Could not install compiled extension." << std::endl;
-                fs::remove(temp_so, ec);
-            } else {
-                std::cerr << "[Dibs] Compiled: " << cpp_path.filename().string() << std::endl;
-            }
+            if (ec) { std::cerr << "[Dibs] Could not install." << std::endl; fs::remove(temp_so, ec); }
+            else std::cerr << "[Dibs] Compiled: " << cpp_path.filename().string() << std::endl;
         } else {
             std::cerr << "[Dibs] Compilation failed for " << cpp_path.filename().string() << std::endl;
             fs::remove(temp_so, ec);
@@ -111,30 +112,22 @@ static void auto_compile_extensions(const fs::path& dir) {
 static void load_extensions() {
     const char* custom_dir = std::getenv("DIBS_EXTENSIONS_DIR");
     const fs::path dir = (custom_dir && *custom_dir) ? fs::path(custom_dir) : fs::path("../extensions");
-
     std::error_code ec;
     if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return;
-
     auto_compile_extensions(dir);
-
     for (const auto& entry : fs::directory_iterator(dir, ec)) {
         if (ec) break;
         if (!entry.is_regular_file() || entry.path().extension() != ".so") continue;
-
         dlerror();
         void* handle = dlopen(entry.path().c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!handle) continue;
-
         using name_fn_t = const char* (*)();
         using desc_fn_t = const char* (*)();
         using exec_fn_t = const char* (*)(const char*);
-
         auto name_fn = reinterpret_cast<name_fn_t>(dlsym(handle, "dibs_extension_name"));
         auto desc_fn = reinterpret_cast<desc_fn_t>(dlsym(handle, "dibs_extension_desc"));
         auto exec_fn = reinterpret_cast<exec_fn_t>(dlsym(handle, "dibs_extension_exec"));
-
         if (!name_fn || !desc_fn || !exec_fn) { dlclose(handle); continue; }
-
         try {
             std::string name(name_fn());
             std::string description(desc_fn());
@@ -146,16 +139,51 @@ static void load_extensions() {
     }
 }
 
-// ------------------ Built-in tools ------------------
+// ============================================================================
+// Built-in tools
+// ============================================================================
 
+// Keeps at most a UTF-8 safe prefix of `s` with `max` bytes.
+static std::string truncate_utf8(const std::string& s, size_t max) {
+    if (s.size() <= max) return s;
+    size_t n = max;
+    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) --n;
+    return s.substr(0, n);
+}
+
+// Very long command output is shortened: the first 10 KB and the last 30 KB are kept.
 static std::string exec_command(const std::string& cmd) {
+    constexpr size_t HEAD = 10000, TAIL = 30000;
     std::array<char, 512> buffer{};
-    std::string result;
+    std::string head, tail;
+    size_t total = 0;
     const std::string full_cmd = "timeout 60s sh -c " + shell_quote(cmd) + " 2>&1";
     std::shared_ptr<FILE> pipe(popen(full_cmd.c_str(), "r"), pclose);
     if (!pipe) return "Error: Failed to run command.";
-    while (fgets(buffer.data(), static_cast<int>(buffer.size()), pipe.get())) result += buffer.data();
-    return result.empty() ? "Command executed (no output)." : result;
+    while (fgets(buffer.data(), static_cast<int>(buffer.size()), pipe.get())) {
+        const size_t n = std::strlen(buffer.data());
+        total += n;
+        size_t used = 0;
+        if (head.size() < HEAD) { used = std::min(n, HEAD - head.size()); head.append(buffer.data(), used); }
+        if (used < n) {
+            tail.append(buffer.data() + used, n - used);
+            if (tail.size() > TAIL * 2) tail.erase(0, tail.size() - TAIL);
+        }
+    }
+    if (total == 0) return "Command executed (no output).";
+    if (tail.size() > TAIL) tail.erase(0, tail.size() - TAIL);
+    const size_t omitted = total - head.size() - tail.size();
+    if (omitted == 0) return head + tail;
+    return head + "\n[... " + std::to_string(omitted) + " bytes of output omitted. For big output use start_job or redirect to a file, "
+           "then read_file with start_line/end_line ...]\n" + tail;
+}
+
+static bool send_notification(const std::string& title, const std::string& message, std::string& err) {
+    const std::string cmd = "timeout 15s termux-notification --title " + shell_quote(truncate_utf8(title, 120)) +
+                            " --content " + shell_quote(truncate_utf8(message, 500)) + " >/dev/null 2>&1";
+    if (std::system(cmd.c_str()) == 0) return true;
+    err = "termux-notification failed. Install the Termux:API app and run: pkg install termux-api";
+    return false;
 }
 
 static std::string read_file(const std::string& path) {
@@ -178,22 +206,159 @@ static std::string list_dir(const std::string& path) {
         for (const auto& entry : fs::directory_iterator(path))
             result += entry.path().filename().string() + "\n";
         return result.empty() ? "Directory is empty." : result;
-    } catch (const std::exception& e) {
-        return "Error: Could not read directory: " + std::string(e.what());
+    } catch (const std::exception& e) { return "Error: " + std::string(e.what()); }
+}
+
+static std::string read_file_range(const std::string& path, long long start_line, long long end_line, size_t max_chars) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) return "Error: Could not open file.";
+
+    if (start_line <= 0 && end_line <= 0) {
+        std::string data(max_chars + 1, '\0');
+        in.read(&data[0], static_cast<std::streamsize>(data.size()));
+        const size_t got = static_cast<size_t>(in.gcount());
+        if (got <= max_chars) { data.resize(got); return data; }
+        data.resize(max_chars);
+        data = truncate_utf8(data, max_chars);
+        std::error_code ec;
+        const auto size = fs::file_size(path, ec);
+        const std::string of = ec ? std::string() : " of " + std::to_string(static_cast<unsigned long long>(size));
+        return data + "\n[... truncated at " + std::to_string(max_chars) + " bytes" + of +
+               ". Use start_line/end_line to read the rest ...]";
     }
+
+    if (start_line < 1) start_line = 1;
+    if (end_line > 0 && end_line < start_line) return "Error: end_line must be >= start_line.";
+    const long long last = end_line > 0 ? end_line : std::numeric_limits<long long>::max();
+    std::string out, line;
+    long long n = 0, first = 0, shown_last = 0;
+    bool capped = false;
+    while (std::getline(in, line)) {
+        ++n;
+        if (n < start_line || n > last || capped) continue;
+        if (out.empty() && line.size() > max_chars) line = truncate_utf8(line, max_chars) + " [line truncated]";
+        if (!out.empty() && out.size() + line.size() + 1 > max_chars) { capped = true; continue; }
+        out += line; out += '\n';
+        if (!first) first = n;
+        shown_last = n;
+    }
+    if (!first) return "Error: start_line " + std::to_string(start_line) + " is past the end of the file (" + std::to_string(n) + " lines).";
+    std::string header = "[lines " + std::to_string(first) + "-" + std::to_string(shown_last) + " of " + std::to_string(n);
+    if (capped) header += "; output limit reached, continue with start_line=" + std::to_string(shown_last + 1);
+    return header + "]\n" + out;
+}
+
+static std::string edit_file(const json& args, bool& is_error) {
+    if (!args.contains("path") || !args["path"].is_string() || !args.contains("old_str") || !args["old_str"].is_string() ||
+        !args.contains("new_str") || !args["new_str"].is_string()) {
+        is_error = true; return "Error: 'path', 'old_str' and 'new_str' (strings) are required.";
+    }
+    const std::string path = args["path"].get<std::string>();
+    const std::string old_str = args["old_str"].get<std::string>();
+    const std::string new_str = args["new_str"].get<std::string>();
+    const bool replace_all = args.contains("replace_all") && args["replace_all"].is_boolean() && args["replace_all"].get<bool>();
+    if (old_str.empty()) { is_error = true; return "Error: old_str must not be empty."; }
+    if (old_str == new_str) { is_error = true; return "Error: old_str and new_str are identical, nothing to change."; }
+
+    std::error_code ec;
+    const fs::path real = fs::canonical(path, ec);
+    const std::string target = ec ? path : real.string();
+
+    std::string data;
+    {
+        std::ifstream in(target, std::ios::binary);
+        if (!in.is_open()) { is_error = true; return "Error: Could not open file."; }
+        data.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    }
+
+    size_t count = 0;
+    for (size_t pos = data.find(old_str); pos != std::string::npos; pos = data.find(old_str, pos + old_str.size())) ++count;
+    if (count == 0) {
+        is_error = true;
+        return "Error: old_str was not found. Check spaces/indentation, or read the file again (read_file with start_line/end_line).";
+    }
+    if (count > 1 && !replace_all) {
+        is_error = true;
+        return "Error: old_str appears " + std::to_string(count) + " times. Add more surrounding text so it is unique, or set replace_all=true.";
+    }
+
+    const size_t first_hit = data.find(old_str);
+    const long long line_no = 1 + std::count(data.begin(), data.begin() + static_cast<std::ptrdiff_t>(first_hit), '\n');
+    std::string out;
+    out.reserve(data.size() + new_str.size());
+    size_t pos = 0, hit;
+    while ((hit = data.find(old_str, pos)) != std::string::npos) {
+        out.append(data, pos, hit - pos);
+        out += new_str;
+        pos = hit + old_str.size();
+        if (!replace_all) break;
+    }
+    out.append(data, pos, std::string::npos);
+
+    struct stat st{};
+    const bool have_mode = ::stat(target.c_str(), &st) == 0;
+    const std::string tmp = target + ".dibs-tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f.is_open()) { is_error = true; return "Error: Could not write next to the file (permission?)."; }
+        f << out;
+        f.flush();
+        if (!f.good()) { f.close(); std::remove(tmp.c_str()); is_error = true; return "Error: Failed while writing file."; }
+    }
+    if (have_mode) chmod(tmp.c_str(), st.st_mode & 07777);
+    if (std::rename(tmp.c_str(), target.c_str()) != 0) {
+        std::remove(tmp.c_str());
+        is_error = true; return "Error: Could not replace the file.";
+    }
+    return "Edited " + path + " (first change at line " + std::to_string(line_no) + "): " +
+           std::to_string(replace_all ? count : 1) + " replacement(s).";
+}
+
+static std::string find_files(const std::string& root, const std::string& pattern, long long max_depth, long long max_results) {
+    std::error_code ec;
+    const fs::path base(root.empty() ? "." : root);
+    if (!fs::is_directory(base, ec)) return "Error: not a directory: " + base.string();
+    const auto lower = [](std::string v) {
+        std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return v;
+    };
+    const std::string pat = lower(pattern.empty() ? "*" : pattern);
+    const bool match_path = pat.find('/') != std::string::npos;
+    if (max_depth < 1) max_depth = 10;
+    if (max_results < 1) max_results = 200;
+    if (max_results > 2000) max_results = 2000;
+
+    std::string out;
+    long long found = 0;
+    bool truncated = false;
+    fs::recursive_directory_iterator it(base, fs::directory_options::skip_permission_denied, ec), end;
+    if (ec) return "Error: " + ec.message();
+    while (it != end) {
+        if (it.depth() + 1 >= max_depth) it.disable_recursion_pending();
+        const fs::path& p = it->path();
+        const std::string rel = p.lexically_relative(base).string();
+        const std::string subject = lower(match_path ? rel : p.filename().string());
+        if (fnmatch(pat.c_str(), subject.c_str(), 0) == 0) {
+            if (found >= max_results) { truncated = true; break; }
+            std::error_code ec2;
+            out += rel + (it->is_directory(ec2) ? "/" : "") + "\n";
+            ++found;
+        }
+        it.increment(ec);
+        if (ec) break;
+    }
+    if (out.empty()) return "No matches.";
+    if (truncated) out += "[... more matches exist; narrow the pattern or raise max_results ...]\n";
+    return out;
 }
 
 static std::string fetch_url(const std::string& url) {
     std::string protocol = "http://", host = url;
     if (url.rfind("https://", 0) == 0) { protocol = "https://"; host = url.substr(8); }
     else if (url.rfind("http://", 0) == 0) { host = url.substr(7); }
-
     size_t slash_pos = host.find('/');
     std::string path = "/";
-    if (slash_pos != std::string::npos) {
-        path = host.substr(slash_pos);
-        host = host.substr(0, slash_pos);
-    }
+    if (slash_pos != std::string::npos) { path = host.substr(slash_pos); host = host.substr(0, slash_pos); }
     httplib::Client cli(protocol + host);
     cli.set_connection_timeout(5, 0);
     cli.set_read_timeout(10, 0);
@@ -203,10 +368,381 @@ static std::string fetch_url(const std::string& url) {
     return "Error: Failed to fetch URL.";
 }
 
-// ------------------ MCP helpers ------------------
+// ============================================================================
+// Background jobs
+// ============================================================================
+
+static fs::path dibs_home();
+static bool write_private_file(const fs::path& p, const std::string& data);
+
+struct Job {
+    int id = 0;
+    std::string command, cwd;
+    pid_t pid = -1;
+    std::string state = "running";
+    int exit_code = -1, term_signal = 0;
+    long long started = 0, ended = 0;
+    bool stop_requested = false;
+    int notify = -1;  // -1 = auto (only jobs that ran 30s+), 0 = never, 1 = always
+};
+
+static std::mutex jobs_mutex;
+static std::map<int, Job> jobs;
+static int next_job_id = 1;
+static const size_t MAX_RUNNING_JOBS = 16;
+
+static long long unix_now() {
+    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+static fs::path jobs_dir() { return dibs_home() / "jobs"; }
+static fs::path job_log_path(int id) { return jobs_dir() / (std::to_string(id) + ".log"); }
+static fs::path job_meta_path(int id) { return jobs_dir() / (std::to_string(id) + ".json"); }
+
+static std::string format_duration(long long s) {
+    if (s < 0) s = 0;
+    const long long h = s / 3600, m = (s % 3600) / 60, sec = s % 60;
+    std::string out;
+    if (h) out += std::to_string(h) + "h ";
+    if (h || m) out += std::to_string(m) + "m ";
+    out += std::to_string(sec) + "s";
+    return out;
+}
+
+static std::string format_time(long long t) {
+    std::time_t tt = static_cast<std::time_t>(t);
+    std::tm tmv{}; localtime_r(&tt, &tmv);
+    char buf[32]; std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tmv);
+    return buf;
+}
+
+static json job_to_json(const Job& j) {
+    return {{"id", j.id}, {"command", j.command}, {"cwd", j.cwd}, {"pid", j.pid}, {"state", j.state},
+            {"exit_code", j.exit_code}, {"signal", j.term_signal}, {"started", j.started}, {"ended", j.ended},
+            {"stop_requested", j.stop_requested}};
+}
+
+static void save_job_meta(const Job& j) {
+    write_private_file(job_meta_path(j.id), job_to_json(j).dump() + "\n");
+}
+
+static bool get_job_id(const json& args, int& id) {
+    try {
+        if (!args.contains("id")) return false;
+        if (args["id"].is_number_integer()) { id = args["id"].get<int>(); return true; }
+        if (args["id"].is_string()) { id = std::stoi(args["id"].get<std::string>()); return true; }
+    } catch (...) {}
+    return false;
+}
+
+static long long get_int_arg(const json& args, const char* key, long long def) {
+    try {
+        if (!args.contains(key)) return def;
+        if (args[key].is_number()) return args[key].get<long long>();
+        if (args[key].is_string()) return std::stoll(args[key].get<std::string>());
+    } catch (...) {}
+    return def;
+}
+
+static void watch_child(int id, pid_t pid, int notify_mode) {
+    std::thread([id, pid, notify_mode]() {
+        int status = 0; pid_t r;
+        do { r = waitpid(pid, &status, 0); } while (r < 0 && errno == EINTR);
+        std::string command, state;
+        int exit_code = -1;
+        long long duration = 0;
+        {
+            std::lock_guard<std::mutex> lock(jobs_mutex);
+            auto it = jobs.find(id);
+            if (it == jobs.end()) return;
+            Job& j = it->second;
+            j.ended = unix_now();
+            if (r < 0) j.state = "lost";
+            else if (WIFEXITED(status)) { j.state = "exited"; j.exit_code = WEXITSTATUS(status); }
+            else if (WIFSIGNALED(status)) { j.term_signal = WTERMSIG(status); j.state = j.stop_requested ? "stopped" : "signaled"; }
+            else j.state = "lost";
+            save_job_meta(j);
+            command = j.command; state = j.state; exit_code = j.exit_code; duration = j.ended - j.started;
+        }
+        // Phone notification when a job ends (outside the lock: it can take a few seconds).
+        if (notify_mode == 0 || state == "stopped") return;
+        if (notify_mode < 0 && duration < 30) return;
+        const bool ok = (state == "exited" && exit_code == 0);
+        std::string detail = ok ? "finished" : (state == "exited" ? "failed (exit " + std::to_string(exit_code) + ")" : state);
+        std::string err;
+        send_notification(std::string("Dibs: job ") + std::to_string(id) + " " + (ok ? "done" : "problem"),
+                          truncate_utf8(command, 80) + "\n" + detail + " after " + format_duration(duration), err);
+    }).detach();
+}
+
+static void watch_adopted(int id, pid_t pid) {
+    std::thread([id, pid]() {
+        while (kill(-pid, 0) == 0 || errno == EPERM) std::this_thread::sleep_for(std::chrono::seconds(2));
+        std::lock_guard<std::mutex> lock(jobs_mutex);
+        auto it = jobs.find(id);
+        if (it == jobs.end()) return;
+        it->second.state = "lost";
+        it->second.ended = unix_now();
+        save_job_meta(it->second);
+    }).detach();
+}
+
+static void jobs_init() {
+    std::error_code ec;
+    fs::create_directories(jobs_dir(), ec);
+    chmod(jobs_dir().c_str(), 0700);
+    const long long cutoff = unix_now() - 7 * 24 * 3600;
+    std::lock_guard<std::mutex> lock(jobs_mutex);
+    for (const auto& entry : fs::directory_iterator(jobs_dir(), ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file() || entry.path().extension() != ".json") continue;
+        try {
+            std::ifstream in(entry.path());
+            const json m = json::parse(in);
+            Job j;
+            j.id = m.value("id", 0);
+            if (j.id <= 0) continue;
+            j.command = m.value("command", "");
+            j.cwd = m.value("cwd", "");
+            j.pid = m.value("pid", -1);
+            j.state = m.value("state", "lost");
+            j.exit_code = m.value("exit_code", -1);
+            j.term_signal = m.value("signal", 0);
+            j.started = m.value("started", 0LL);
+            j.ended = m.value("ended", 0LL);
+            j.stop_requested = m.value("stop_requested", false);
+            next_job_id = std::max(next_job_id, j.id + 1);
+            if (j.state != "running" && j.ended > 0 && j.ended < cutoff) {
+                std::error_code rec;
+                fs::remove(job_meta_path(j.id), rec);
+                fs::remove(job_log_path(j.id), rec);
+                continue;
+            }
+            if (j.state == "running") {
+                if (j.pid > 1 && (kill(-j.pid, 0) == 0 || errno == EPERM)) watch_adopted(j.id, j.pid);
+                else { j.state = "lost"; j.ended = unix_now(); save_job_meta(j); }
+            }
+            jobs[j.id] = j;
+        } catch (...) {}
+    }
+}
+
+static std::string job_start(const json& args, bool& is_error) {
+    if (!args.contains("command") || !args["command"].is_string() || args["command"].get<std::string>().empty()) {
+        is_error = true; return "Error: 'command' (string) is required.";
+    }
+    const std::string command = args["command"].get<std::string>();
+    int notify_mode = -1;
+    if (args.contains("notify") && args["notify"].is_boolean()) notify_mode = args["notify"].get<bool>() ? 1 : 0;
+    std::string cwd = args.value("cwd", "");
+    if (!cwd.empty()) {
+        std::error_code ec;
+        if (!fs::is_directory(cwd, ec)) { is_error = true; return "Error: cwd is not a directory: " + cwd; }
+    }
+    int id = 0;
+    {
+        std::lock_guard<std::mutex> lock(jobs_mutex);
+        size_t running = 0;
+        for (const auto& kv : jobs) if (kv.second.state == "running") ++running;
+        if (running >= MAX_RUNNING_JOBS) {
+            is_error = true;
+            return "Error: too many running jobs. Stop one with stop_job first.";
+        }
+        id = next_job_id++;
+    }
+    std::error_code ec;
+    fs::create_directories(jobs_dir(), ec);
+    chmod(jobs_dir().c_str(), 0700);
+    const std::string log_path = job_log_path(id).string();
+    const int log_fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (log_fd < 0) { is_error = true; return "Error: could not create log file."; }
+    long max_fd = sysconf(_SC_OPEN_MAX);
+    if (max_fd < 0 || max_fd > 4096) max_fd = 4096;
+    const char* cmd_c = command.c_str();
+    const char* cwd_c = cwd.empty() ? nullptr : cwd.c_str();
+    const pid_t pid = fork();
+    if (pid < 0) { close(log_fd); is_error = true; return "Error: fork failed."; }
+    if (pid == 0) {
+        setsid();
+        std::signal(SIGPIPE, SIG_DFL);
+        const int null_fd = open("/dev/null", O_RDONLY);
+        if (null_fd >= 0) dup2(null_fd, STDIN_FILENO);
+        dup2(log_fd, STDOUT_FILENO);
+        dup2(log_fd, STDERR_FILENO);
+        for (int fd = 3; fd < max_fd; ++fd) close(fd);
+        if (cwd_c && chdir(cwd_c) != 0) _exit(126);
+        execlp("sh", "sh", "-c", cmd_c, static_cast<char*>(nullptr));
+        _exit(127);
+    }
+    close(log_fd);
+    Job j;
+    j.id = id; j.command = command; j.cwd = cwd; j.pid = pid; j.started = unix_now();
+    { std::lock_guard<std::mutex> lock(jobs_mutex); jobs[id] = j; save_job_meta(j); }
+    watch_child(id, pid, notify_mode);
+    return "Started job " + std::to_string(id) + " (pid " + std::to_string(pid) + "). No time limit.\n"
+           "Check it with job_status {\"id\": " + std::to_string(id) + "}; stop it with stop_job.\n"
+           "Output goes to " + log_path;
+}
+
+static std::string tail_lines_of(const fs::path& p, int n, uintmax_t& total_size) {
+    std::error_code ec;
+    total_size = fs::exists(p, ec) ? fs::file_size(p, ec) : 0;
+    if (ec || total_size == 0) { total_size = 0; return ""; }
+    const uintmax_t window = 65536;
+    const uintmax_t start = total_size > window ? total_size - window : 0;
+    std::ifstream in(p, std::ios::binary);
+    in.seekg(static_cast<std::streamoff>(start));
+    std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (start > 0) {
+        const size_t nl = data.find('\n');
+        data = (nl == std::string::npos) ? data : data.substr(nl + 1);
+    }
+    while (!data.empty() && data.back() == '\n') data.pop_back();
+    size_t pos = data.size(); int lines = 0;
+    while (pos > 0 && lines < n) {
+        const size_t prev = data.rfind('\n', pos - 1);
+        if (prev == std::string::npos) { pos = 0; ++lines; break; }
+        pos = prev; ++lines;
+        if (lines >= n) { ++pos; break; }
+    }
+    return data.substr(pos == 0 || pos > data.size() ? 0 : pos);
+}
+
+static std::string job_describe(const Job& j) {
+    const long long end = (j.state == "running") ? unix_now() : (j.ended ? j.ended : unix_now());
+    std::string s = "Job " + std::to_string(j.id) + " - ";
+    if (j.state == "running") s += "RUNNING";
+    else if (j.state == "exited") s += "FINISHED (exit code " + std::to_string(j.exit_code) + (j.exit_code == 0 ? ", success)" : ", failed)");
+    else if (j.state == "stopped") s += "STOPPED by stop_job (signal " + std::to_string(j.term_signal) + ")";
+    else if (j.state == "signaled") s += "KILLED by signal " + std::to_string(j.term_signal) + " (not by stop_job)";
+    else s += "ENDED, exit code unknown (Dibs restarted while it ran)";
+    s += "\nCommand: " + j.command;
+    if (!j.cwd.empty()) s += "\nCwd: " + j.cwd;
+    s += "\nStarted: " + format_time(j.started) + " | Elapsed: " + format_duration(end - j.started);
+    if (j.state == "running") s += " | PID: " + std::to_string(j.pid);
+    return s;
+}
+
+static std::string job_status(const json& args, bool& is_error) {
+    int id = 0;
+    if (!get_job_id(args, id)) { is_error = true; return "Error: 'id' is required."; }
+    long long wait_s = std::min<long long>(std::max<long long>(get_int_arg(args, "wait_seconds", 0), 0), 30);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(wait_s);
+    Job j;
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> lock(jobs_mutex);
+            auto it = jobs.find(id);
+            if (it == jobs.end()) { is_error = true; return "Error: no job with id " + std::to_string(id) + "."; }
+            j = it->second;
+        }
+        if (j.state != "running" || std::chrono::steady_clock::now() >= deadline) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    std::string out = job_describe(j);
+    uintmax_t size = 0;
+    if (args.contains("offset")) {
+        const uintmax_t offset = static_cast<uintmax_t>(std::max<long long>(get_int_arg(args, "offset", 0), 0));
+        std::error_code ec;
+        size = fs::exists(job_log_path(id), ec) ? fs::file_size(job_log_path(id), ec) : 0;
+        std::string chunk;
+        if (offset < size) {
+            const size_t want = static_cast<size_t>(std::min<uintmax_t>(size - offset, 30000));
+            std::ifstream in(job_log_path(id), std::ios::binary);
+            in.seekg(static_cast<std::streamoff>(offset));
+            chunk.resize(want);
+            in.read(&chunk[0], static_cast<std::streamsize>(want));
+            chunk.resize(static_cast<size_t>(in.gcount()));
+        }
+        out += "\nOutput: " + std::to_string(size) + " bytes total | next_offset=" + std::to_string(offset + chunk.size());
+        out += "\n--- output from byte " + std::to_string(offset) + " ---\n" + chunk;
+    } else {
+        const int n = static_cast<int>(std::min<long long>(std::max<long long>(get_int_arg(args, "tail_lines", 30), 1), 500));
+        std::string tail = tail_lines_of(job_log_path(id), n, size);
+        if (tail.size() > 30000) tail = "...\n" + tail.substr(tail.size() - 30000);
+        out += "\nOutput: " + std::to_string(size) + " bytes total | next_offset=" + std::to_string(size);
+        out += "\n--- last " + std::to_string(n) + " lines ---\n" + (tail.empty() ? "(no output yet)" : tail);
+    }
+    return out;
+}
+
+static std::string job_stop(const json& args, bool& is_error) {
+    int id = 0;
+    if (!get_job_id(args, id)) { is_error = true; return "Error: 'id' is required."; }
+    const bool force = args.value("force", false);
+    std::lock_guard<std::mutex> lock(jobs_mutex);
+    auto it = jobs.find(id);
+    if (it == jobs.end()) { is_error = true; return "Error: no job with id " + std::to_string(id) + "."; }
+    Job& j = it->second;
+    if (j.state != "running") return "Job " + std::to_string(id) + " is not running.";
+    j.stop_requested = true;
+    save_job_meta(j);
+    const int sig = force ? SIGKILL : SIGTERM;
+    kill(-j.pid, sig);
+    kill(j.pid, sig);
+    if (!force) {
+        const pid_t pid = j.pid;
+        std::thread([id, pid]() {
+            std::this_thread::sleep_for(std::chrono::seconds(5));
+            std::lock_guard<std::mutex> lk(jobs_mutex);
+            auto f = jobs.find(id);
+            if (f != jobs.end() && f->second.state == "running" && f->second.pid == pid) {
+                kill(-pid, SIGKILL); kill(pid, SIGKILL);
+            }
+        }).detach();
+    }
+    return "Stop requested for job " + std::to_string(id) + ".";
+}
+
+static std::string job_list() {
+    std::lock_guard<std::mutex> lock(jobs_mutex);
+    if (jobs.empty()) return "No jobs.";
+    std::string out; int shown = 0;
+    for (auto it = jobs.rbegin(); it != jobs.rend() && shown < 30; ++it, ++shown) {
+        const Job& j = it->second;
+        const long long end = (j.state == "running") ? unix_now() : (j.ended ? j.ended : unix_now());
+        std::string st = j.state == "exited" ? "exited(" + std::to_string(j.exit_code) + ")" : j.state;
+        std::string cmd = j.command.substr(0, 70);
+        std::replace(cmd.begin(), cmd.end(), '\n', ' ');
+        out += "#" + std::to_string(j.id) + "  " + st + "  " + format_duration(end - j.started) + "  " + cmd +
+               (j.command.size() > 70 ? "..." : "") + "\n";
+    }
+    return out;
+}
+
+// ============================================================================
+// MCP helpers
+// ============================================================================
+
+static std::string utf8_clean(const std::string& s) {
+    std::string out; out.reserve(s.size());
+    size_t i = 0; const size_t n = s.size();
+    while (i < n) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        size_t len = 0;
+        if (c < 0x80) len = 1;
+        else if (c >= 0xC2 && c <= 0xDF) len = 2;
+        else if (c >= 0xE0 && c <= 0xEF) len = 3;
+        else if (c >= 0xF0 && c <= 0xF4) len = 4;
+        bool ok = len > 0 && i + len <= n;
+        for (size_t k = 1; ok && k < len; ++k)
+            if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) ok = false;
+        if (ok && len == 3) {
+            const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+            if ((c == 0xE0 && c1 < 0xA0) || (c == 0xED && c1 >= 0xA0)) ok = false;
+        }
+        if (ok && len == 4) {
+            const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+            if ((c == 0xF0 && c1 < 0x90) || (c == 0xF4 && c1 >= 0x90)) ok = false;
+        }
+        if (ok) { out.append(s, i, len); i += len; }
+        else { out += "\xEF\xBF\xBD"; ++i; }
+    }
+    return out;
+}
 
 static json text_content(const std::string& text) {
-    return json::array({json{{"type", "text"}, {"text", text}}});
+    return json::array({json{{"type", "text"}, {"text", utf8_clean(text)}}});
 }
 
 static bool parse_extension_mcp_result(const std::string& raw, json& content, bool& is_error) {
@@ -214,7 +750,6 @@ static bool parse_extension_mcp_result(const std::string& raw, json& content, bo
         const json parsed = json::parse(raw);
         if (!parsed.is_object() || !parsed.contains("_dibs_mcp_content") || !parsed["_dibs_mcp_content"].is_array())
             return false;
-
         json validated = json::array();
         for (const auto& item : parsed["_dibs_mcp_content"]) {
             if (!item.is_object() || !item.contains("type") || !item["type"].is_string()) continue;
@@ -242,46 +777,146 @@ static json tool_definition(const std::string& name, const std::string& descript
     };
 }
 
+// ============================================================================
+// Automatic safety guard (no setup needed)
+//   Refuses a few catastrophic shell commands (rm -rf /, mkfs, ...)
+//   Set DIBS_ALLOW_DANGEROUS=1 to turn the guard off.
+// ============================================================================
+
+static bool is_protected_path(std::string arg) {
+    arg.erase(std::remove_if(arg.begin(), arg.end(), [](char c) { return c == '"' || c == '\''; }), arg.end());
+    if (arg.size() >= 2 && arg.compare(arg.size() - 2, 2, "/*") == 0) arg.resize(arg.size() - 2);
+    while (!arg.empty() && arg.back() == '/') arg.pop_back();
+    if (arg.empty()) return true;  // "/" or "/*"
+    static const char* const protected_paths[] = {
+        "~", "$home", "${home}", "/etc", "/usr", "/bin", "/sbin", "/lib", "/boot", "/dev", "/proc",
+        "/sys", "/var", "/system", "/data", "/sdcard", "/storage", "/home", "/root"};
+    for (const char* p : protected_paths) if (arg == p) return true;
+    return false;
+}
+
+static bool is_destructive_command(const std::string& cmd) {
+    const char* allow = std::getenv("DIBS_ALLOW_DANGEROUS");
+    if (allow && std::string(allow) == "1") return false;
+
+    std::string c = cmd;
+    std::transform(c.begin(), c.end(), c.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+
+    std::string squeezed;
+    for (char ch : c) if (!std::isspace(static_cast<unsigned char>(ch))) squeezed += ch;
+    if (squeezed.find(":(){:|:&};:") != std::string::npos) return true;  // fork bomb
+    static const char* const raw_devices[] = {">/dev/sd", ">/dev/nvme", ">/dev/mmcblk", ">/dev/vd"};
+    for (const char* d : raw_devices) if (squeezed.find(d) != std::string::npos) return true;
+
+    for (char& ch : c) if (ch == ';' || ch == '|' || ch == '&' || ch == '(' || ch == ')' || ch == '`' || ch == '\n') ch = '\x01';
+    std::vector<std::string> segments;
+    {
+        size_t from = 0;
+        while (from <= c.size()) {
+            size_t to = c.find('\x01', from);
+            if (to == std::string::npos) to = c.size();
+            segments.push_back(c.substr(from, to - from));
+            from = to + 1;
+        }
+    }
+    for (const auto& seg : segments) {
+        std::vector<std::string> tok;
+        std::string cur;
+        for (char ch : seg) {
+            if (std::isspace(static_cast<unsigned char>(ch))) { if (!cur.empty()) { tok.push_back(cur); cur.clear(); } }
+            else cur += ch;
+        }
+        if (!cur.empty()) tok.push_back(cur);
+        size_t i = 0;
+        while (i < tok.size() && (tok[i] == "sudo" || tok[i] == "env" || tok[i] == "command" || tok[i] == "nohup" || tok[i] == "time")) ++i;
+        if (i >= tok.size()) continue;
+        std::string prog = tok[i];
+        const size_t slash = prog.find_last_of('/');
+        if (slash != std::string::npos) prog = prog.substr(slash + 1);
+        const auto flag_has = [&](char f) {
+            for (size_t k = i + 1; k < tok.size(); ++k)
+                if (tok[k].size() > 1 && tok[k][0] == '-' && tok[k][1] != '-' && tok[k].find(f) != std::string::npos) return true;
+            return false;
+        };
+        const auto has_tok = [&](const char* t) {
+            for (size_t k = i + 1; k < tok.size(); ++k) if (tok[k] == t) return true;
+            return false;
+        };
+
+        if (prog == "rm") {
+            const bool recursive = flag_has('r') || has_tok("--recursive") || has_tok("--no-preserve-root");
+            if (!recursive) continue;
+            if (has_tok("--no-preserve-root")) return true;
+            for (size_t k = i + 1; k < tok.size(); ++k)
+                if (tok[k][0] != '-' && is_protected_path(tok[k])) return true;
+        } else if (prog.rfind("mkfs", 0) == 0) {
+            return true;
+        } else if (prog == "dd") {
+            for (size_t k = i + 1; k < tok.size(); ++k) if (tok[k].rfind("of=/dev/", 0) == 0) return true;
+        } else if (prog == "chmod" || prog == "chown" || prog == "chgrp") {
+            if (!(flag_has('r') || has_tok("--recursive"))) continue;
+            for (size_t k = i + 1; k < tok.size(); ++k)
+                if (tok[k][0] != '-' && is_protected_path(tok[k])) return true;
+        }
+    }
+    return false;
+}
+
 static json process_mcp_request(const json& req) {
     if (!req.is_object() || !req.contains("method") || !req["method"].is_string()) {
         return {{"jsonrpc", "2.0"}, {"id", req.value("id", json(nullptr))}, {"error", {{"code", -32600}, {"message", "Invalid Request"}}}};
     }
-
     const bool has_id = req.contains("id");
     const json id = has_id ? req["id"] : json(nullptr);
     const std::string method = req["method"].get<std::string>();
-
     if (!has_id) return json();
-
     json response = {{"jsonrpc", "2.0"}, {"id", id}};
 
     if (method == "initialize") {
+        static const char* const supported[] = {"2025-06-18", "2025-03-26", "2024-11-05"};
+        std::string version = supported[0];
+        if (req.contains("params") && req["params"].is_object() &&
+            req["params"].contains("protocolVersion") && req["params"]["protocolVersion"].is_string()) {
+            const std::string wanted = req["params"]["protocolVersion"].get<std::string>();
+            for (const char* v : supported) if (wanted == v) { version = wanted; break; }
+        }
         response["result"] = {
-            {"protocolVersion", "2024-11-05"},
+            {"protocolVersion", version},
             {"capabilities", {{"tools", json::object()}}},
-            {"serverInfo", {{"name", "dibs-mega"}, {"version", "1.2.0"}}}
+            {"serverInfo", {{"name", "dibs-mega"}, {"version", DIBS_VERSION}}}
         };
         return response;
     }
-
-    if (method == "ping") {
-        response["result"] = json::object();
-        return response;
-    }
+    if (method == "ping") { response["result"] = json::object(); return response; }
 
     if (method == "tools/list") {
         json tools = json::array({
-            {{"name", "run_command"}, {"description", "Execute a shell command with a 60s timeout."}, {"inputSchema", {{"type", "object"}, {"properties", {{"command", {{"type", "string"}}}}}, {"required", json::array({"command"})}}}},
-            {{"name", "read_file"}, {"description", "Read a file."}, {"inputSchema", {{"type", "object"}, {"properties", {{"path", {{"type", "string"}}}}}, {"required", json::array({"path"})}}}},
+            {{"name", "run_command"}, {"description", "Execute a shell command with a 60s timeout. Very long output is shortened (start and end are kept)."}, {"inputSchema", {{"type", "object"}, {"properties", {{"command", {{"type", "string"}}}}}, {"required", json::array({"command"})}}}},
+            {{"name", "read_file"}, {"description", "Read a file. Optional start_line/end_line (1-based) read only that range. Long output is cut at max_chars (default 50000) and says how to continue."}, {"inputSchema", {{"type", "object"}, {"properties", {{"path", {{"type", "string"}}}, {"start_line", {{"type", "integer"}}}, {"end_line", {{"type", "integer"}}}, {"max_chars", {{"type", "integer"}}}}}, {"required", json::array({"path"})}}}},
             {{"name", "write_file"}, {"description", "Write to a file."}, {"inputSchema", {{"type", "object"}, {"properties", {{"path", {{"type", "string"}}}, {"content", {{"type", "string"}}}}}, {"required", json::array({"path", "content"})}}}},
             {{"name", "list_dir"}, {"description", "List files in a directory."}, {"inputSchema", {{"type", "object"}, {"properties", {{"path", {{"type", "string"}}}}}, {"required", json::array({"path"})}}}},
             {{"name", "fetch_url"}, {"description", "Fetch URL content over HTTP/HTTPS."}, {"inputSchema", {{"type", "object"}, {"properties", {{"url", {{"type", "string"}}}}}, {"required", json::array({"url"})}}}},
             {{"name", "get_battery"}, {"description", "Get battery percentage."}, {"inputSchema", {{"type", "object"}, {"properties", json::object()}}}},
             {{"name", "sys_info"}, {"description", "Get system information."}, {"inputSchema", {{"type", "object"}, {"properties", json::object()}}}},
-            {{"name", "search_code"}, {"description", "Search for a text pattern recursively in files using grep."}, {"inputSchema", {{"type", "object"}, {"properties", {{"path", {{"type", "string"}}}, {"pattern", {{"type", "string"}}}}}, {"required", json::array({"path", "pattern"})}}}},
-            {{"name", "debug_binary"}, {"description", "Run a binary with gdb and return the backtrace if it crashes."}, {"inputSchema", {{"type", "object"}, {"properties", {{"binary_path", {{"type", "string"}}}, {"args", {{"type", "string"}}}}}, {"required", json::array({"binary_path"})}}}},
-            {{"name", "get_thermal"}, {"description", "Get the CPU temperature of the device in Celsius."}, {"inputSchema", {{"type", "object"}, {"properties", json::object()}}}}
+            {{"name", "search_code"}, {"description", "Search for a text pattern recursively using grep."}, {"inputSchema", {{"type", "object"}, {"properties", {{"path", {{"type", "string"}}}, {"pattern", {{"type", "string"}}}}}, {"required", json::array({"path", "pattern"})}}}},
+            {{"name", "debug_binary"}, {"description", "Run a binary with gdb."}, {"inputSchema", {{"type", "object"}, {"properties", {{"binary_path", {{"type", "string"}}}, {"args", {{"type", "string"}}}}}, {"required", json::array({"binary_path"})}}}},
+            {{"name", "get_thermal"}, {"description", "Get battery temperature in Celsius (via Termux:API)."}, {"inputSchema", {{"type", "object"}, {"properties", json::object()}}}}
         });
+        tools.push_back({{"name", "start_job"}, {"description", "Run a shell command in the background with NO time limit. Sends a phone notification when it ends (automatic for jobs that ran 30s+; set notify true/false to force)."},
+            {"inputSchema", {{"type", "object"}, {"properties", {{"command", {{"type", "string"}}}, {"cwd", {{"type", "string"}}}, {"notify", {{"type", "boolean"}}}}}, {"required", json::array({"command"})}}}});
+        tools.push_back({{"name", "job_status"}, {"description", "Check a background job."},
+            {"inputSchema", {{"type", "object"}, {"properties", {{"id", {{"type", "integer"}}}, {"tail_lines", {{"type", "integer"}}}, {"offset", {{"type", "integer"}}}, {"wait_seconds", {{"type", "integer"}}}}}, {"required", json::array({"id"})}}}});
+        tools.push_back({{"name", "stop_job"}, {"description", "Stop a background job."},
+            {"inputSchema", {{"type", "object"}, {"properties", {{"id", {{"type", "integer"}}}, {"force", {{"type", "boolean"}}}}}, {"required", json::array({"id"})}}}});
+        tools.push_back({{"name", "list_jobs"}, {"description", "List background jobs."},
+            {"inputSchema", {{"type", "object"}, {"properties", json::object()}}}});
+
+        tools.push_back({{"name", "edit_file"}, {"description", "Edit a file by replacing exact text (old_str -> new_str) without rewriting the whole file. old_str must match exactly once unless replace_all is true."},
+            {"inputSchema", {{"type", "object"}, {"properties", {{"path", {{"type", "string"}}}, {"old_str", {{"type", "string"}}}, {"new_str", {{"type", "string"}}}, {"replace_all", {{"type", "boolean"}}}}}, {"required", json::array({"path", "old_str", "new_str"})}}}});
+        tools.push_back({{"name", "find_files"}, {"description", "Find files and folders by name pattern (e.g. *.cpp) under a directory. Case-insensitive."},
+            {"inputSchema", {{"type", "object"}, {"properties", {{"pattern", {{"type", "string"}}}, {"path", {{"type", "string"}}}, {"max_depth", {{"type", "integer"}}}, {"max_results", {{"type", "integer"}}}}}, {"required", json::array({"pattern"})}}}});
+        tools.push_back({{"name", "notify"}, {"description", "Show a notification on the phone (Termux:API)."},
+            {"inputSchema", {{"type", "object"}, {"properties", {{"message", {{"type", "string"}}}, {"title", {{"type", "string"}}}}}, {"required", json::array({"message"})}}}});
 
         for (const auto& ext : loaded_extensions) tools.push_back(tool_definition(ext.name, ext.description));
         response["result"] = {{"tools", tools}};
@@ -292,15 +927,44 @@ static json process_mcp_request(const json& req) {
         try {
             if (!req.contains("params") || !req["params"].is_object() || !req["params"].contains("name"))
                 return {{"jsonrpc", "2.0"}, {"id", id}, {"error", {{"code", -32602}, {"message", "Invalid params"}}}};
-
             const auto& params = req["params"];
             const std::string tool_name = params["name"].get<std::string>();
             const json args = params.value("arguments", json::object());
-
             std::string result_text; json content; bool is_error = false; bool extension_found = false;
 
-            if (tool_name == "run_command") result_text = exec_command(args["command"]);
-            else if (tool_name == "read_file") result_text = read_file(args["path"]);
+            const bool blocked = (tool_name == "run_command" || tool_name == "start_job") &&
+                                 args.contains("command") && args["command"].is_string() &&
+                                 is_destructive_command(args["command"].get<std::string>());
+
+            if (blocked) {
+                result_text = "Blocked by Dibs safety guard: this command looks destructive (it could wipe the system or a disk). "
+                              "Use a more specific path if this was intentional.";
+                is_error = true;
+            }
+            else if (tool_name == "run_command") result_text = exec_command(args["command"]);
+            else if (tool_name == "start_job") result_text = job_start(args, is_error);
+            else if (tool_name == "job_status") result_text = job_status(args, is_error);
+            else if (tool_name == "stop_job") result_text = job_stop(args, is_error);
+            else if (tool_name == "list_jobs") result_text = job_list();
+            else if (tool_name == "read_file") {
+                const long long max_chars = std::max<long long>(1000, std::min<long long>(get_int_arg(args, "max_chars", 50000), 500000));
+                result_text = read_file_range(args["path"].get<std::string>(), get_int_arg(args, "start_line", 0),
+                                              get_int_arg(args, "end_line", 0), static_cast<size_t>(max_chars));
+                if (result_text.rfind("Error:", 0) == 0) is_error = true;
+            }
+            else if (tool_name == "edit_file") result_text = edit_file(args, is_error);
+            else if (tool_name == "find_files") {
+                result_text = find_files(args.value("path", std::string(".")), args.value("pattern", std::string("*")),
+                                         get_int_arg(args, "max_depth", 10), get_int_arg(args, "max_results", 200));
+                if (result_text.rfind("Error:", 0) == 0) is_error = true;
+            }
+            else if (tool_name == "notify") {
+                const std::string message = args.value("message", std::string());
+                std::string err;
+                if (message.empty()) { result_text = "Error: 'message' is required."; is_error = true; }
+                else if (send_notification(args.value("title", std::string("Dibs")), message, err)) result_text = "Notification sent.";
+                else { result_text = "Error: " + err; is_error = true; }
+            }
             else if (tool_name == "write_file") result_text = write_file(args["path"], args["content"]);
             else if (tool_name == "list_dir") result_text = list_dir(args["path"]);
             else if (tool_name == "fetch_url") result_text = fetch_url(args["url"]);
@@ -313,14 +977,18 @@ static json process_mcp_request(const json& req) {
             else if (tool_name == "search_code") result_text = exec_command("grep -rn " + shell_quote(args["pattern"].get<std::string>()) + " " + shell_quote(args["path"].get<std::string>()));
             else if (tool_name == "debug_binary") result_text = exec_command("gdb -batch -ex run -ex bt --args " + shell_quote(args["binary_path"].get<std::string>()) + " " + args.value("args", ""));
             else if (tool_name == "get_thermal") {
-                std::string raw_temp = read_file("/sys/class/thermal/thermal_zone0/temp");
-                if (raw_temp.rfind("Error:", 0) == 0) { result_text = raw_temp; is_error = true; }
-                else {
-                    try { result_text = "CPU Temperature: " + std::to_string(std::stod(raw_temp) / 1000.0).substr(0, 4) + " °C"; }
-                    catch (...) { result_text = "Error parsing temperature"; is_error = true; }
+                // Termux:API only reports the battery temperature, not the CPU temperature.
+                const std::string raw = exec_command("timeout 15s termux-battery-status");
+                const json status = json::parse(raw, nullptr, false);
+                if (status.is_object() && status.contains("temperature") && status["temperature"].is_number()) {
+                    char text[64];
+                    std::snprintf(text, sizeof(text), "Battery Temperature: %.1f °C", status["temperature"].get<double>());
+                    result_text = text;
+                } else {
+                    result_text = "Error: termux-battery-status failed. Install the Termux:API app and run: pkg install termux-api\n" + utf8_clean(raw.substr(0, 300));
+                    is_error = true;
                 }
-            }
-            else {
+            } else {
                 for (const auto& ext : loaded_extensions) {
                     if (tool_name == ext.name) {
                         extension_found = true;
@@ -335,12 +1003,10 @@ static json process_mcp_request(const json& req) {
                 }
                 if (!extension_found) return {{"jsonrpc", "2.0"}, {"id", id}, {"error", {{"code", -32601}, {"message", "Tool not found: " + tool_name}}}};
             }
-
             if (content.is_null()) content = text_content(result_text);
             response["result"] = {{"content", content}};
             if (is_error) response["result"]["isError"] = true;
             return response;
-
         } catch (const std::exception& e) {
             return {{"jsonrpc", "2.0"}, {"id", id}, {"result", {{"content", text_content(std::string("Error: ") + e.what())}, {"isError", true}}}};
         }
@@ -348,21 +1014,120 @@ static json process_mcp_request(const json& req) {
     return {{"jsonrpc", "2.0"}, {"id", id}, {"error", {{"code", -32601}, {"message", "Method not found"}}}};
 }
 
-// ------------------ Auth / CLI helpers ------------------
+// ============================================================================
+// Settings & security helpers
+// ============================================================================
+
+struct Settings {
+    std::string token;
+    std::string tunnel_token;
+    std::string public_host;
+    std::string ngrok_domain;
+};
+
+static std::string trim(std::string s) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+    size_t i = 0;
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    return s.substr(i);
+}
+
+static std::string to_lower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
+    return s;
+}
+
+static bool ends_with(const std::string& s, const std::string& suffix) {
+    return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+static std::string normalize_host(std::string h) {
+    h = trim(h);
+    if (h.rfind("https://", 0) == 0) h = h.substr(8);
+    else if (h.rfind("http://", 0) == 0) h = h.substr(7);
+    const size_t slash = h.find('/');
+    if (slash != std::string::npos) h = h.substr(0, slash);
+    return to_lower(h);
+}
+
+static fs::path dibs_home() {
+    const char* custom = std::getenv("DIBS_HOME");
+    if (custom && *custom) return fs::path(custom);
+    const char* home = std::getenv("HOME");
+    return fs::path((home && *home) ? home : ".") / ".dibs";
+}
 
 static bool is_loopback(const std::string& host) {
     return host == "127.0.0.1" || host == "localhost" || host == "::1";
 }
 
+static bool write_private_file(const fs::path& p, const std::string& data) {
+    std::error_code ec;
+    fs::create_directories(p.parent_path(), ec);
+    chmod(p.parent_path().c_str(), 0700);
+    const int fd = open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return false;
+    fchmod(fd, 0600);
+    size_t off = 0;
+    while (off < data.size()) {
+        const ssize_t n = ::write(fd, data.data() + off, data.size() - off);
+        if (n <= 0) { close(fd); return false; }
+        off += static_cast<size_t>(n);
+    }
+    close(fd);
+    return true;
+}
+
 static std::string generate_token() {
-    std::random_device rd;
+    unsigned char buf[32];
+    bool ok = false;
+    if (FILE* f = std::fopen("/dev/urandom", "rb")) {
+        ok = std::fread(buf, 1, sizeof(buf), f) == sizeof(buf);
+        std::fclose(f);
+    }
+    if (!ok) {
+        std::random_device rd;
+        for (auto& b : buf) b = static_cast<unsigned char>(rd() & 0xff);
+    }
     static const char* hex = "0123456789abcdef";
     std::string t;
-    for (int i = 0; i < 32; ++i) t += hex[rd() % 16];
+    for (unsigned char b : buf) { t += hex[b >> 4]; t += hex[b & 15]; }
     return t;
 }
 
-// Constant-time comparison so the token can't be guessed through timing.
+static std::string load_or_create_token(bool rotate) {
+    const fs::path p = dibs_home() / "token";
+    if (!rotate) {
+        std::ifstream in(p);
+        std::string t;
+        if (in && std::getline(in, t)) {
+            t = trim(t);
+            if (t.size() >= 32) return t;
+        }
+    }
+    const std::string t = generate_token();
+    if (!write_private_file(p, t + "\n"))
+        std::cerr << "[Dibs] WARNING: could not save the token.\n";
+    return t;
+}
+
+static void load_settings_file(Settings& s) {
+    std::ifstream in(dibs_home() / "config.json");
+    if (!in) return;
+    try {
+        const json j = json::parse(in);
+        s.tunnel_token = j.value("tunnel_token", s.tunnel_token);
+        s.public_host = j.value("public_host", s.public_host);
+        s.ngrok_domain = j.value("ngrok_domain", s.ngrok_domain);
+    } catch (...) {}
+}
+
+static void save_settings_file(const Settings& s) {
+    const json j = {{"tunnel_token", s.tunnel_token}, {"public_host", s.public_host}, {"ngrok_domain", s.ngrok_domain}};
+    if (!write_private_file(dibs_home() / "config.json", j.dump(2) + "\n"))
+        std::cerr << "[Dibs] WARNING: could not save settings.\n";
+}
+
 static bool safe_equals(const std::string& a, const std::string& b) {
     if (a.size() != b.size()) return false;
     unsigned char diff = 0;
@@ -370,9 +1135,8 @@ static bool safe_equals(const std::string& a, const std::string& b) {
     return diff == 0;
 }
 
-// Accepts either  "Authorization: Bearer <token>"  or the secret URL  /mcp/<token>
-static bool is_authorized(const httplib::Request& req, const std::string& token) {
-    if (token.empty()) return true;
+static bool is_authorized_mcp(const httplib::Request& req, const std::string& token) {
+    if (token.empty()) return false;
     const std::string auth = req.get_header_value("Authorization");
     if (auth.rfind("Bearer ", 0) == 0 && safe_equals(auth.substr(7), token)) return true;
     const std::string prefix = "/mcp/";
@@ -380,114 +1144,302 @@ static bool is_authorized(const httplib::Request& req, const std::string& token)
     return false;
 }
 
-static void print_help() {
-    std::cout <<
-        "Dibs MCP server\n\n"
-        "Usage: dibs [options]\n"
-        "  (no options)      Interactive start: asks about network and internet access\n"
-        "  --local           Only this device, skip all questions\n"
-        "  --remote          Allow devices on your network (token is mandatory)\n"
-        "  --tunnel          Also open a public HTTPS link (needs cloudflared)\n"
-        "  --no-tunnel       Do not open a public link\n"
-        "  --host <addr>     Bind address (default 127.0.0.1)\n"
-        "  --port <n>        Port (default 8080)\n"
-        "  --token <secret>  Access token (auto-generated when needed)\n"
-        "  -h, --help        Show this help\n\n"
-        "Env: DIBS_HOST, DIBS_PORT, DIBS_TOKEN, DIBS_EXTENSIONS_DIR, DIBS_CXX\n";
+static std::string host_without_port(std::string h) {
+    h = trim(h);
+    if (!h.empty() && h[0] == '[') {
+        const size_t e = h.find(']');
+        return to_lower(e == std::string::npos ? h : h.substr(1, e - 1));
+    }
+    const size_t c = h.rfind(':');
+    if (c != std::string::npos && h.find(':') == c) h = h.substr(0, c);
+    return to_lower(h);
 }
 
-// ------------------ Interactive prompts ------------------
+static bool is_ip_literal(const std::string& h) {
+    if (h.empty()) return false;
+    if (h.find(':') != std::string::npos) return true;
+    return std::all_of(h.begin(), h.end(), [](unsigned char c) { return std::isdigit(c) || c == '.'; });
+}
+
+static bool host_allowed(const std::string& raw_host, const Settings& s) {
+    const std::string h = host_without_port(raw_host);
+    if (h.empty()) return false;
+    if (h == "localhost" || is_ip_literal(h)) return true;
+    if (!s.public_host.empty() && h == s.public_host) return true;
+    if (!s.ngrok_domain.empty() && h == s.ngrok_domain) return true;
+    if (ends_with(h, ".trycloudflare.com")) return true;
+    return false;
+}
+
+static std::mutex fail_mutex;
+static std::deque<std::chrono::steady_clock::time_point> fail_times;
+
+static bool too_many_failures() {
+    std::lock_guard<std::mutex> lock(fail_mutex);
+    const auto now = std::chrono::steady_clock::now();
+    while (!fail_times.empty() && now - fail_times.front() > std::chrono::seconds(60)) fail_times.pop_front();
+    return fail_times.size() >= 10;
+}
+
+static void record_failure() {
+    std::lock_guard<std::mutex> lock(fail_mutex);
+    fail_times.push_back(std::chrono::steady_clock::now());
+}
+
+// ============================================================================
+// print_help
+// ============================================================================
+
+static void print_help() {
+    std::cout <<
+        "Dibs v" << DIBS_VERSION << " - MCP server\n\n"
+        "Usage: dibs [options]\n"
+        "  (no options)           Interactive start\n"
+        "  --local                Only this device\n"
+        "  --remote               Allow devices on your network\n"
+        "  --tunnel               Also open a public HTTPS link\n"
+        "  --no-tunnel            Do not open a public link\n"
+        "  --host <addr>          Bind address (default 127.0.0.1)\n"
+        "  --port <n>             Port (default 8080)\n"
+        "  --token <secret>       Use your own access secret (min 16 chars)\n"
+        "  --reset-token          Generate a new saved secret\n"
+        "\n"
+        "Fixed public link:\n"
+        "  --tunnel-token <tok>   Cloudflare named-tunnel token\n"
+        "  --public-host <host>   Hostname of that tunnel\n"
+        "  --ngrok-domain <host>  ngrok static domain\n\n"
+        "MCP:    http://<host>:<port>/mcp/<token>  (token in URL for the AI)\n\n"
+        "Env: DIBS_HOST, DIBS_PORT, DIBS_TOKEN, DIBS_TUNNEL_TOKEN, DIBS_PUBLIC_HOST,\n"
+        "     DIBS_NGROK_DOMAIN, DIBS_HOME, DIBS_EXTENSIONS_DIR, DIBS_CXX\n";
+}
+
+// ============================================================================
+// Interactive prompts
+// ============================================================================
+
+static void fix_terminal() {
+    if (!isatty(STDIN_FILENO)) return;
+    termios t{};
+    if (tcgetattr(STDIN_FILENO, &t) != 0) return;
+    t.c_iflag |= ICRNL;
+    t.c_iflag &= ~(INLCR | IGNCR);
+    t.c_oflag |= OPOST | ONLCR;
+    t.c_lflag |= ICANON | ECHO | ISIG | IEXTEN;
+    tcsetattr(STDIN_FILENO, TCSANOW, &t);
+}
 
 static bool ask_yes_no(const std::string& question) {
     std::cout << question << " [y/N]: " << std::flush;
     std::string a;
     if (!std::getline(std::cin, a)) return false;
-    std::transform(a.begin(), a.end(), a.begin(), [](unsigned char c) { return std::tolower(c); });
-    while (!a.empty() && std::isspace(static_cast<unsigned char>(a.back()))) a.pop_back();
-    while (!a.empty() && std::isspace(static_cast<unsigned char>(a.front()))) a.erase(a.begin());
+    a = to_lower(trim(a));
     return a == "y" || a == "yes" || a == "1" || a == "ا" || a == "اه" || a == "أه" || a == "آه" || a == "نعم";
 }
 
-// ------------------ Public tunnel (Cloudflare quick tunnel) ------------------
-// Only started when the user says yes, so it costs no memory otherwise.
+// ============================================================================
+// Public tunnel
+// ============================================================================
 
-static pid_t tunnel_pid = -1;
+static std::mutex out_mutex;
+static const char* UI_LINE = "──────────────────────────────────────────────────────";
+
+static void ui_row(const std::string& label, const std::string& value) {
+    std::cout << "  " << std::left << std::setw(12) << label << value << "\n";
+}
+
+static void print_public_link(const std::string& url, bool fixed) {
+    std::lock_guard<std::mutex> lock(out_mutex);
+    std::cout << "\n  ● Public link " << (fixed ? "(fixed, never changes)" : "(changes every run)") << "\n"
+              << "    " << url << "\n";
+    if (!fixed) std::cout << "    Tip: for a fixed link use --ngrok-domain <domain> (see --help)\n";
+    std::cout << "    Keep it private - it gives full control of this device.\n\n" << std::flush;
+}
+
+static std::atomic<pid_t> tunnel_pid{-1};
+static std::atomic<bool> tunnel_stopping{false};
 
 static void stop_tunnel() {
-    if (tunnel_pid > 0) {
-        kill(tunnel_pid, SIGTERM);
-        waitpid(tunnel_pid, nullptr, 0);
+    tunnel_stopping = true;
+    const pid_t pid = tunnel_pid.load();
+    if (pid > 0) {
+        kill(-pid, SIGTERM);
+        kill(pid, SIGTERM);
+        waitpid(pid, nullptr, 0);
         tunnel_pid = -1;
     }
 }
 
 static void on_signal(int) {
-    if (tunnel_pid > 0) kill(tunnel_pid, SIGTERM);
+    tunnel_stopping = true;
+    const pid_t pid = tunnel_pid.load();
+    if (pid > 0) { kill(-pid, SIGTERM); kill(pid, SIGTERM); }
     _exit(0);
 }
 
-static bool start_tunnel(int port, const std::string& token) {
-    if (std::system("command -v cloudflared >/dev/null 2>&1") != 0) {
-        std::cout << "[Dibs] cloudflared is not installed. Install it first (Termux: pkg install cloudflared).\n";
+struct TunnelSpec {
+    std::vector<std::string> args;
+    std::string env_token;  // exported as TUNNEL_TOKEN for the tunnel process only (named tunnel)
+    bool quick = false;
+    std::string mcp_token;
+};
+
+static pid_t spawn_tunnel(const TunnelSpec& spec, int& read_fd) {
+    int fds[2];
+    if (pipe(fds) != 0) return -1;
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    std::vector<char*> argv;
+    for (const auto& a : spec.args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+    const pid_t pid = fork();
+    if (pid < 0) { close(fds[0]); close(fds[1]); return -1; }
+    if (pid == 0) {
+        setsid();
+        const int null_fd = open("/dev/null", O_RDONLY);
+        if (null_fd >= 0) { dup2(null_fd, STDIN_FILENO); if (null_fd != STDIN_FILENO) close(null_fd); }
+        dup2(fds[1], STDOUT_FILENO);
+        dup2(fds[1], STDERR_FILENO);
+        close(fds[0]); close(fds[1]);
+        if (!spec.env_token.empty()) setenv("TUNNEL_TOKEN", spec.env_token.c_str(), 1);
+        execvp(argv[0], argv.data());
+        _exit(127);
+    }
+    close(fds[1]);
+    read_fd = fds[0];
+    return pid;
+}
+
+// Reads the tunnel's output; if the tunnel process dies, starts it again (waiting 3s, then longer, up to 60s).
+static void tunnel_supervisor(TunnelSpec spec, pid_t pid, int fd) {
+    int delay = 3;
+    for (;;) {
+        const auto began = std::chrono::steady_clock::now();
+        if (pid > 0) {
+            if (FILE* f = fdopen(fd, "r")) {
+                const std::regex re(R"(https://[a-z0-9-]+\.trycloudflare\.com)");
+                char line[1024];
+                bool printed = false;
+                while (fgets(line, sizeof(line), f)) {
+                    std::cmatch m;
+                    if (spec.quick && !printed && std::regex_search(line, m, re)) {
+                        print_public_link(m.str() + "/mcp/" + spec.mcp_token, false);
+                        printed = true;
+                    }
+                    if (!spec.quick) {
+                        const std::string l(line);
+                        if (l.find("ERR_NGROK") != std::string::npos || l.find("lvl=eror") != std::string::npos || l.find(" ERR ") != std::string::npos) {
+                            std::lock_guard<std::mutex> lock(out_mutex);
+                            std::cout << "  ! tunnel: " << trim(l.substr(0, 300)) << std::endl;
+                        }
+                    }
+                }
+                fclose(f);
+            } else {
+                close(fd);
+            }
+            int status = 0; pid_t r;
+            do { r = waitpid(pid, &status, 0); } while (r < 0 && errno == EINTR);
+        }
+        if (tunnel_stopping) return;
+
+        const long long ran = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - began).count();
+        delay = (ran > 60) ? 3 : std::min(delay * 2, 60);
+        {
+            std::lock_guard<std::mutex> lock(out_mutex);
+            std::cout << "[Dibs] Tunnel stopped. Reconnecting in " << delay << "s..." << std::endl;
+        }
+        for (int i = 0; i < delay && !tunnel_stopping; ++i) std::this_thread::sleep_for(std::chrono::seconds(1));
+        if (tunnel_stopping) return;
+
+        int new_fd = -1;
+        pid = spawn_tunnel(spec, new_fd);
+        fd = new_fd;
+        tunnel_pid = pid;
+        if (tunnel_stopping && pid > 0) { kill(-pid, SIGTERM); kill(pid, SIGTERM); return; }
+    }
+}
+
+static bool start_tunnel(int port, const Settings& s) {
+    enum Mode { QUICK, NAMED, NGROK } mode = QUICK;
+    std::vector<std::string> args;
+    std::string binary;
+
+    if (!s.tunnel_token.empty()) {
+        mode = NAMED;
+        binary = "cloudflared";
+        args = {"cloudflared", "tunnel", "--no-autoupdate", "run"};
+    } else if (!s.ngrok_domain.empty()) {
+        mode = NGROK;
+        binary = "ngrok";
+        args = {"ngrok", "http", "--url=https://" + s.ngrok_domain, "--log=stdout", "--log-format=logfmt", std::to_string(port)};
+        if (std::system("command -v termux-chroot >/dev/null 2>&1") == 0) args.insert(args.begin(), "termux-chroot");
+    } else {
+        binary = "cloudflared";
+        args = {"cloudflared", "tunnel", "--url", "http://127.0.0.1:" + std::to_string(port)};
+    }
+
+    if (std::system(("command -v " + binary + " >/dev/null 2>&1").c_str()) != 0) {
+        std::cout << "[Dibs] " << binary << " is not installed. Termux: pkg install " << binary << "\n";
         return false;
     }
 
-    int fds[2];
-    if (pipe(fds) != 0) return false;
+    TunnelSpec spec;
+    spec.args = args;
+    spec.quick = (mode == QUICK);
+    spec.mcp_token = s.token;
+    if (mode == NAMED) spec.env_token = s.tunnel_token;
 
-    const pid_t pid = fork();
-    if (pid < 0) { close(fds[0]); close(fds[1]); return false; }
-
-    if (pid == 0) {
-        dup2(fds[1], STDOUT_FILENO);
-        dup2(fds[1], STDERR_FILENO);
-        close(fds[0]);
-        close(fds[1]);
-        const std::string url = "http://127.0.0.1:" + std::to_string(port);
-        execlp("cloudflared", "cloudflared", "tunnel", "--url", url.c_str(), static_cast<char*>(nullptr));
-        _exit(127);
-    }
-
-    close(fds[1]);
+    int fd = -1;
+    const pid_t pid = spawn_tunnel(spec, fd);
+    if (pid < 0) return false;
     tunnel_pid = pid;
     std::atexit(stop_tunnel);
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
+    std::signal(SIGHUP, on_signal);
+    std::thread(tunnel_supervisor, spec, pid, fd).detach();
 
-    std::thread([fd = fds[0], token]() {
-        FILE* f = fdopen(fd, "r");
-        if (!f) return;
-        const std::regex re(R"(https://[a-z0-9-]+\.trycloudflare\.com)");
-        char line[1024];
-        bool printed = false;
-        while (fgets(line, sizeof(line), f)) {
-            std::cmatch m;
-            if (!printed && std::regex_search(line, m, re)) {
-                std::cout << "\n[Dibs] Public URL (keep it private):\n"
-                          << "       " << m.str() << "/mcp/" << token << "\n" << std::endl;
-                printed = true;
-            }
-        }
-        fclose(f);
-        if (!printed) std::cout << "[Dibs] Tunnel stopped without producing a URL." << std::endl;
-    }).detach();
-
-    std::cout << "[Dibs] Opening public tunnel, the URL will be printed in a few seconds..." << std::endl;
+    if (mode == NAMED) {
+        if (!s.public_host.empty()) print_public_link("https://" + s.public_host + "/mcp/" + s.token, true);
+        else std::cout << "  ! Named tunnel started, but --public-host is not set.\n";
+    } else if (mode == NGROK) {
+        print_public_link("https://" + s.ngrok_domain + "/mcp/" + s.token, true);
+    } else {
+        std::cout << "  … opening quick tunnel, the link will appear in a few seconds" << std::endl;
+    }
     return true;
 }
+
+static std::string env_string(const char* name) {
+    const char* v = std::getenv(name);
+    return (v && *v) ? std::string(v) : std::string();
+}
+
+// ============================================================================
+// main
+// ============================================================================
 
 int main(int argc, char** argv) {
     const char* host_env = std::getenv("DIBS_HOST");
     const char* port_env = std::getenv("DIBS_PORT");
-    const char* token_env = std::getenv("DIBS_TOKEN");
     std::string host = (host_env && *host_env) ? host_env : "127.0.0.1";
-    std::string token = (token_env && *token_env) ? token_env : "";
     int port = 8080;
     if (port_env && *port_env) {
         try { port = std::stoi(port_env); } catch (...) { port = 8080; }
     }
 
-    // Tri-state: -1 = not decided (ask), 0 = no, 1 = yes
+    Settings st;
+    load_settings_file(st);
+    if (!env_string("DIBS_TUNNEL_TOKEN").empty()) st.tunnel_token = env_string("DIBS_TUNNEL_TOKEN");
+    if (!env_string("DIBS_PUBLIC_HOST").empty()) st.public_host = normalize_host(env_string("DIBS_PUBLIC_HOST"));
+    if (!env_string("DIBS_NGROK_DOMAIN").empty()) st.ngrok_domain = normalize_host(env_string("DIBS_NGROK_DOMAIN"));
+    st.public_host = normalize_host(st.public_host);
+    st.ngrok_domain = normalize_host(st.ngrok_domain);
+
+    std::string explicit_token = env_string("DIBS_TOKEN");
+    bool rotate_token = false;
+    bool save_cfg = false;
+
     int want_network = (host_env && *host_env) ? (is_loopback(host) ? 0 : 1) : -1;
     int want_tunnel = -1;
 
@@ -502,11 +1454,18 @@ int main(int argc, char** argv) {
         else if (a == "--port" && i + 1 < argc) {
             try { port = std::stoi(argv[++i]); } catch (...) { std::cerr << "Invalid port\n"; return 1; }
         }
-        else if (a == "--token" && i + 1 < argc) token = argv[++i];
+        else if (a == "--token" && i + 1 < argc) explicit_token = argv[++i];
+        else if (a == "--reset-token") rotate_token = true;
+        else if (a == "--tunnel-token" && i + 1 < argc) { st.tunnel_token = trim(argv[++i]); save_cfg = true; }
+        else if (a == "--public-host" && i + 1 < argc) { st.public_host = normalize_host(argv[++i]); save_cfg = true; }
+        else if (a == "--ngrok-domain" && i + 1 < argc) { st.ngrok_domain = normalize_host(argv[++i]); save_cfg = true; }
         else { std::cerr << "Unknown option: " << a << "\n"; print_help(); return 1; }
     }
 
-    // Ask only when running in a terminal and the option was not given explicitly.
+    if (save_cfg) save_settings_file(st);
+
+    fix_terminal();
+
     const bool interactive = isatty(STDIN_FILENO) != 0;
     if (interactive && (want_network < 0 || want_tunnel < 0)) {
         std::cout << "\n=== Dibs setup ===\n";
@@ -520,60 +1479,80 @@ int main(int argc, char** argv) {
     if (want_tunnel < 0) want_tunnel = 0;
 
     if (want_network == 1 && is_loopback(host)) host = "0.0.0.0";
-
-    // Never expose a shell to the network or the internet without a secret.
     const bool remote = !is_loopback(host);
-    if ((remote || want_tunnel == 1) && token.empty()) token = generate_token();
+
+    if (!explicit_token.empty()) {
+        if (explicit_token.size() < 16) { std::cerr << "[Dibs] --token must be at least 16 chars.\n"; return 1; }
+        st.token = explicit_token;
+    } else {
+        st.token = load_or_create_token(rotate_token);
+    }
 
     load_extensions();
+    jobs_init();
 
     httplib::Server svr_http;
+    svr_http.set_payload_max_length(16 * 1024 * 1024);
 
-    auto setup_routes = [&token](auto& server) {
-        server.Post(R"(/mcp(/.*)?)", [&token](const httplib::Request& req, httplib::Response& res) {
-            res.set_header("Access-Control-Allow-Origin", "*");
-            res.set_header("Access-Control-Allow-Headers", "Content-Type, Authorization");
-            res.set_header("Access-Control-Allow-Methods", "POST, OPTIONS");
-            if (!is_authorized(req, token)) {
-                res.status = 401;
-                res.set_content("{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32001,\"message\":\"Unauthorized\"}}", "application/json");
-                return;
-            }
+    auto setup_routes = [&st](auto& server) {
+        // ---- MCP ----
+        server.Post(R"(/mcp(/.*)?)", [&st](const httplib::Request& req, httplib::Response& res) {
+            res.set_header("Cache-Control", "no-store");
+            res.set_header("X-Content-Type-Options", "nosniff");
+            const auto reject = [&res](int status, const char* message) {
+                res.status = status;
+                res.set_content(std::string("{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32001,\"message\":\"") + message + "\"}}", "application/json");
+            };
+            if (req.has_header("Origin")) { reject(403, "Browser requests not allowed"); return; }
+            if (!host_allowed(req.get_header_value("Host"), st)) { reject(403, "Host not allowed"); return; }
+            if (too_many_failures()) { reject(429, "Too many failed attempts"); return; }
+            if (!is_authorized_mcp(req, st.token)) { record_failure(); reject(401, "Unauthorized"); return; }
+            if (req.get_header_value("Content-Type").rfind("application/json", 0) != 0) { reject(415, "Content-Type must be application/json"); return; }
             try {
                 const json request = json::parse(req.body);
                 const json response = process_mcp_request(request);
                 if (response.is_null()) { res.status = 202; res.set_content("", "application/json"); return; }
                 res.set_content(response.dump(), "application/json");
             } catch (const json::exception&) {
-                res.status = 400; res.set_content("{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}", "application/json");
+                res.status = 400;
+                res.set_content("{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}", "application/json");
             } catch (const std::exception& e) {
-                res.status = 500; res.set_content(json{{"error", e.what()}}.dump(), "application/json");
+                res.status = 500;
+                res.set_content(json{{"error", e.what()}}.dump(), "application/json");
             }
         });
 
-        server.Options(R"(/mcp(/.*)?)", [](const httplib::Request&, httplib::Response& res) {
-            res.status = 204;
-            res.set_header("Access-Control-Allow-Origin", "*");
-            res.set_header("Access-Control-Allow-Headers", "Content-Type, Authorization");
-            res.set_header("Access-Control-Allow-Methods", "POST, OPTIONS");
+        // ---- /mcp with any other method: 405 (this server answers POST only) ----
+        const auto method_not_allowed = [](const httplib::Request&, httplib::Response& res) {
+            res.status = 405;
+            res.set_header("Allow", "POST");
+            res.set_header("Cache-Control", "no-store");
+            res.set_content("{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32000,\"message\":\"Method not allowed\"}}", "application/json");
+        };
+        server.Get(R"(/mcp(/.*)?)", method_not_allowed);
+        server.Delete(R"(/mcp(/.*)?)", method_not_allowed);
+
+        // ---- Catch all ----
+        server.Get(R"(.*)", [](const httplib::Request& req, httplib::Response& res) {
+            res.status = 404;
+            res.set_content("404 Not Found: " + req.path + "\n\nThis is Dibs. Did you mean to go to /mcp/<token>?", "text/plain");
         });
     };
 
     setup_routes(svr_http);
 
-    std::cout << "========================================\n";
-    std::cout << "Dibs Mega MCP Server v1.2.0 is running!\n";
-    std::cout << "Network access: " << (remote ? "ON (devices on your network)" : "OFF (this device only)") << "\n";
-    std::cout << "Internet link:  " << (want_tunnel == 1 ? "ON (public HTTPS)" : "OFF") << "\n";
-    if (token.empty()) {
-        std::cout << "HTTP Endpoint:  http://" << host << ":" << port << "/mcp\n";
-    } else {
-        std::cout << "HTTP Endpoint:  http://" << host << ":" << port << "/mcp/" << token << "\n";
-        std::cout << "Auth:           Bearer token or the secret URL above. Keep it private!\n";
-    }
-    std::cout << "========================================" << std::endl;
+    const std::string shown_host = (host == "0.0.0.0") ? "127.0.0.1" : host;
+    std::cout << "\n  " << UI_LINE << "\n  Dibs v" << DIBS_VERSION << "\n  " << UI_LINE << "\n";
+    ui_row("Status", "● running");
+    ui_row("Network", remote ? "ON   (devices on your Wi-Fi)" : "OFF  (this device only)");
+    ui_row("Internet", want_tunnel == 1 ? "ON   (opening tunnel...)" : "OFF");
+    ui_row("MCP URL", "http://" + shown_host + ":" + std::to_string(port) + "/mcp/" + st.token);
+    ui_row("Token", st.token);
+    std::cout << "  " << UI_LINE << "\n"
+              << "  The MCP URL (with token) is for the AI client only.\n"
+              << std::endl;
 
-    if (want_tunnel == 1) start_tunnel(port, token);
+    if (want_tunnel == 1) start_tunnel(port, st);
 
     if (!svr_http.listen(host.c_str(), port)) {
         std::cerr << "[Dibs] Failed to bind " << host << ":" << port << std::endl;

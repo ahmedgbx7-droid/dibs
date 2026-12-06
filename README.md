@@ -1,10 +1,10 @@
 # Dibs 🥤
 
-**A lightweight C++ [MCP](https://modelcontextprotocol.io) (Model Context Protocol) server for Termux and Linux.**
+A lightweight C++ [MCP](https://modelcontextprotocol.io) (Model Context Protocol) server for Termux and Linux.
 
-Dibs exposes your device to an AI client as a set of tools: run shell commands, read and write files, fetch URLs, inspect system state, and load your own tools as C++ plugins that are compiled automatically on startup.
+Dibs exposes your device to an AI client as a set of tools: run shell commands, read, write and edit files, fetch URLs, run long background jobs, inspect system state, and load your own tools as C++ plugins that are compiled automatically on startup.
 
-> ⚠️ **Security:** Dibs grants **full shell and filesystem access** to whoever can reach it, and it has **no authentication**. Keep it bound to `127.0.0.1` (the default) and never expose it to the public internet. See [Security](#security).
+> ⚠️ **Security:** Dibs grants full shell and filesystem access to whoever has its access token. Never share the MCP URL (it contains the token), never post it in screenshots or issues, and keep Dibs on `127.0.0.1` unless you really need remote access. See [Security](#security).
 
 ---
 
@@ -29,14 +29,18 @@ Dibs exposes your device to an AI client as a set of tools: run shell commands, 
 
 ## Features
 
-- **MCP over HTTP**: JSON-RPC 2.0 on `POST /mcp` (protocol version `2024-11-05`).
-- **Shell access**: run commands with a 60-second timeout.
-- **Filesystem tools**: read, write and list files and directories.
-- **Web fetching**: retrieve content from any HTTP/HTTPS URL.
-- **Device info**: battery level, CPU temperature, kernel, disk and memory usage.
-- **Dev helpers**: recursive code search (`grep`) and crash backtraces (`gdb`).
-- **Auto-compiling extensions**: drop a `.cpp` file into `extensions/`, and Dibs builds and loads it at startup. Rebuilds happen only when the source is newer than the `.so`.
-- **Image results**: extensions can return images (for example a camera photo or a screenshot) to the AI client.
+- **MCP over HTTP:** JSON-RPC 2.0 on `POST /mcp/<token>` (protocol versions `2025-06-18`, `2025-03-26` and `2024-11-05` are negotiated).
+- **Always authenticated:** every request needs the access token, even on localhost.
+- **Shell access:** run commands with a 60-second timeout, or start background jobs with no time limit.
+- **Filesystem tools:** read (with line ranges), write, edit in place, list and find files.
+- **Web fetching:** retrieve content from any HTTP/HTTPS URL.
+- **Device info:** battery level, battery temperature, kernel, disk and memory usage.
+- **Dev helpers:** recursive code search (`grep`) and crash backtraces (`gdb`).
+- **Phone notifications:** a `notify` tool, plus an automatic notification when a long background job finishes.
+- **Public link in one step:** optional Cloudflare quick tunnel, Cloudflare named tunnel, or ngrok static domain.
+- **Safety guard:** refuses a few catastrophic shell commands (see [Security](#security)).
+- **Auto-compiling extensions:** drop a `.cpp` file into `extensions/`, and Dibs builds and loads it at startup. Rebuilds happen only when the source is newer than the `.so`.
+- **Image results:** extensions can return images (for example a camera photo or a screenshot) to the AI client.
 
 ## Requirements
 
@@ -47,8 +51,9 @@ Dibs exposes your device to an AI client as a set of tools: run shell commands, 
 | `git` + internet access | CMake downloads [cpp-httplib](https://github.com/yhirose/cpp-httplib) v0.15.3 on first configure |
 | [nlohmann-json](https://github.com/nlohmann/json) | JSON handling |
 | `gdb` *(optional)* | Used by the `debug_binary` tool |
-| Termux:API app + `termux-api` package *(optional)* | Used by `speak`, `phone_toolkit`, and the notification example |
-| `libvncclient` *(optional)* | Required by the `vnc_control` extension |
+| Termux:API app + `termux-api` package *(optional)* | Used by `notify`, `get_thermal`, `speak`, `phone_toolkit` |
+| `cloudflared` *(optional)* | Public link via Cloudflare |
+| `ngrok` *(optional)* | Public link via an ngrok static domain |
 
 **Termux**
 
@@ -74,34 +79,46 @@ make
 
 ## Run
 
-Run the binary **from the `build/` directory** so the default extensions path (`../extensions`) resolves correctly:
+Run the binary from the `build/` directory so the default extensions path (`../extensions`) resolves correctly:
 
 ```bash
 ./dibs
 ```
 
-Expected output:
+On start Dibs asks two questions (see [Remote Access](#remote-access)) and then prints a status block:
 
 ```
-========================================
-Dibs Mega MCP Server v1.2.0 is running!
-HTTP Endpoint:  http://127.0.0.1:8080/mcp
-========================================
+  ──────────────────────────────────────────────────────
+  Dibs v1.3.5
+  ──────────────────────────────────────────────────────
+  Status      ● running
+  Network     OFF  (this device only)
+  Internet    OFF
+  MCP URL     http://127.0.0.1:8080/mcp/<token>
+  Token       <token>
+  ──────────────────────────────────────────────────────
 ```
 
-Point your MCP client at `http://127.0.0.1:8080/mcp`.
+Point your MCP client at the **MCP URL**, token included. A token is generated automatically the first time and saved, so the URL stays the same on later runs.
 
 ## Configuration
 
-All settings are optional environment variables.
+Everything is optional. Settings come from environment variables, command-line flags, or the saved config file. `dibs --help` lists all flags.
+
+### Environment variables
 
 | Variable | Default | Description |
 |---|---|---|
 | `DIBS_HOST` | `127.0.0.1` | Address to bind to. Change only if you understand the [risks](#security). |
 | `DIBS_PORT` | `8080` | Port to listen on. |
-| `DIBS_TOKEN` | *(none)* | Secret token. Required automatically when not bound to localhost. |
+| `DIBS_TOKEN` | *(auto-generated)* | Your own access secret (minimum 16 characters). |
+| `DIBS_HOME` | `~/.dibs` | Where Dibs keeps its token, config and job logs. |
 | `DIBS_EXTENSIONS_DIR` | `../extensions` | Folder scanned for extensions. |
 | `DIBS_CXX` | `clang++` | Compiler used to build extensions (for example `g++`). |
+| `DIBS_TUNNEL_TOKEN` | none | Cloudflare named-tunnel token (see [Remote Access](#remote-access)). |
+| `DIBS_PUBLIC_HOST` | none | Hostname of that Cloudflare named tunnel. |
+| `DIBS_NGROK_DOMAIN` | none | Your ngrok static domain (for example `your-name.ngrok-free.dev`). |
+| `DIBS_ALLOW_DANGEROUS` | unset | Set to `1` to turn the [safety guard](#security) off. |
 
 Example:
 
@@ -109,11 +126,35 @@ Example:
 DIBS_CXX=g++ DIBS_PORT=9000 ./dibs
 ```
 
-Command-line flags are listed in [Remote Access](#remote-access); `dibs --help` shows them all.
+### Command-line flags
+
+| Flag | Effect |
+|---|---|
+| `--local` | This device only, no questions. |
+| `--remote` | Allow devices on your network (same Wi-Fi). |
+| `--tunnel` | Also open a public HTTPS link. |
+| `--no-tunnel` | Never open a public link. |
+| `--host <addr>` | Bind address (default `127.0.0.1`). |
+| `--port <n>` | Port (default `8080`). |
+| `--token <secret>` | Use your own access secret (minimum 16 characters). |
+| `--reset-token` | Generate a new saved secret. |
+| `--tunnel-token <tok>` | Cloudflare named-tunnel token (saved to the config file). |
+| `--public-host <host>` | Hostname of that tunnel (saved to the config file). |
+| `--ngrok-domain <host>` | ngrok static domain (saved to the config file). |
+
+### Files Dibs writes
+
+All of them live in `~/.dibs/` (or `$DIBS_HOME`), are created with mode `0600` (folders `0700`), and are **never part of this repository**:
+
+| File | Content |
+|---|---|
+| `token` | The access token. |
+| `config.json` | `tunnel_token`, `public_host`, `ngrok_domain` (only if you set them). |
+| `jobs/` | Logs and metadata of background jobs. |
 
 ## Remote Access
 
-By default Dibs only listens on `127.0.0.1` (this device). When you start it in a terminal it asks you two questions:
+By default Dibs only listens on `127.0.0.1` (this device). When you start it in a terminal it asks two questions:
 
 ```
 === Dibs setup ===
@@ -121,9 +162,9 @@ Allow other devices on your network (same Wi-Fi) to use Dibs? [y/N]:
 Open Dibs to the internet with a public HTTPS link? [y/N]:
 ```
 
-Your answers are applied immediately. Nothing extra is started unless you answer yes, so the default run uses no additional memory.
+Your answers are applied immediately. Nothing extra is started unless you answer yes, so the default run uses no additional memory. When Dibs is not run from a terminal (for example as a service), it does not ask and stays local-only unless you pass flags.
 
-**1. Network access (same Wi-Fi / LAN).** Dibs binds to `0.0.0.0` and **generates a secret token automatically** (it never runs unauthenticated on a network). Use the printed address from the other device:
+**1. Network access (same Wi-Fi / LAN).** Dibs binds to `0.0.0.0`. Use the printed address from the other device:
 
 ```
 http://<device-ip>:8080/mcp/<token>
@@ -131,53 +172,82 @@ http://<device-ip>:8080/mcp/<token>
 
 Find the IP with `ifconfig` or `ip addr`. The token can also be sent as `Authorization: Bearer <token>`. This is plain HTTP, so use it only on networks you trust.
 
-**2. Internet link (public HTTPS).** Dibs starts a free Cloudflare quick tunnel and prints a public URL:
+**2. Internet link (public HTTPS).** Cloud clients such as claude.ai connect from Anthropic's servers, not from your device, so they can only reach a public HTTPS address. A local address like `127.0.0.1` or a LAN IP cannot work for them. Clients running on the same device or computer (Claude Desktop, Claude Code) can use `http://127.0.0.1:8080/mcp/<token>` directly with no tunnel.
 
+Dibs can start the tunnel for you. It runs as a child process and stops when Dibs stops.
+
+### Option A: Cloudflare quick tunnel (free, no account)
+
+```bash
+pkg install cloudflared      # Termux (or see the cloudflared releases page)
+./dibs --tunnel
 ```
-https://random-words.trycloudflare.com/mcp/<token>
+
+Dibs prints a public URL like `https://random-words.trycloudflare.com/mcp/<token>`. **The link changes on every start.**
+
+### Option B: Cloudflare named tunnel (fixed link)
+
+Create a named tunnel in your Cloudflare account, then:
+
+```bash
+./dibs --tunnel --tunnel-token <YOUR_CLOUDFLARE_TUNNEL_TOKEN> --public-host dibs.example.com
 ```
 
-Install it first: `pkg install cloudflared` (Termux) or see the [cloudflared releases](https://github.com/cloudflare/cloudflared/releases). No domain, account or router settings are needed. The tunnel is a child process that stops when Dibs stops, and the link changes on every start.
+The tunnel token is saved to `~/.dibs/config.json` (mode `0600`) so later runs only need `./dibs --tunnel`.
 
-> **Why a public link?** Cloud clients such as claude.ai connect from Anthropic's servers, not from your device, so they can only reach a public HTTPS address. A local address like `127.0.0.1` or a LAN IP cannot work for them. Clients running on the same device or computer (Claude Desktop, Claude Code) can use `http://127.0.0.1:8080/mcp` directly with no tunnel.
+### Option C: ngrok static domain (fixed link)
 
-**Skip the questions** with flags:
+1. Install the `ngrok` CLI and create a free static domain in your ngrok dashboard.
+2. Give the ngrok CLI **your own authtoken**, once:
 
-| Flag | Effect |
-|---|---|
-| `--local` | This device only, no questions |
-| `--remote` | Allow the network, skip that question |
-| `--tunnel` | Open the public link, skip that question |
-| `--no-tunnel` | Never open a public link |
-| `--host`, `--port`, `--token` | Manual control |
+   ```bash
+   ngrok config add-authtoken <YOUR_NGROK_AUTHTOKEN>
+   ```
 
-When Dibs is not run from a terminal (for example as a service), it does not ask and stays local-only unless you pass flags.
+   > 🔑 **Your ngrok authtoken goes here, in ngrok's own config on your machine. It is not stored in Dibs and it is not included in this repository.** Never commit it. If you ever pasted it somewhere public, revoke it in the ngrok dashboard and create a new one.
+3. Start Dibs with your domain:
+
+   ```bash
+   ./dibs --tunnel --ngrok-domain your-name.ngrok-free.dev
+   ```
+
+The domain is saved to `~/.dibs/config.json`, and the link `https://your-name.ngrok-free.dev/mcp/<token>` never changes.
+
+> **Keep the full link private.** Anyone who has it can control your device.
 
 ## Built-in Tools
 
 | Tool | Arguments | Description |
 |---|---|---|
-| `run_command` | `command` | Run a shell command (60 s timeout, stdout and stderr combined). |
-| `read_file` | `path` | Read a file. |
+| `run_command` | `command` | Run a shell command (60 s timeout, stdout and stderr combined). Very long output is shortened, keeping the start and the end. |
+| `read_file` | `path`, `start_line`, `end_line`, `max_chars` *(optional)* | Read a file, or only a 1-based line range. Output is cut at `max_chars` (default 50000) and says how to continue. |
 | `write_file` | `path`, `content` | Write (overwrite) a file. |
+| `edit_file` | `path`, `old_str`, `new_str`, `replace_all` *(optional)* | Replace exact text without rewriting the whole file. `old_str` must match exactly once unless `replace_all` is true. |
 | `list_dir` | `path` | List a directory. |
-| `fetch_url` | `url` | HTTP/HTTPS GET (5 s connect, 10 s read timeout). |
-| `get_battery` | none | Battery percentage from `/sys/class/power_supply`. |
-| `get_thermal` | none | CPU temperature in °C from `thermal_zone0`. |
-| `sys_info` | none | `uname`, disk usage of `/data`, and memory usage. |
+| `find_files` | `pattern`, `path`, `max_depth`, `max_results` *(optional)* | Find files and folders by name pattern (for example `*.cpp`), case-insensitive. |
 | `search_code` | `path`, `pattern` | Recursive `grep -rn`. |
+| `fetch_url` | `url` | HTTP/HTTPS GET (5 s connect, 10 s read timeout). |
+| `start_job` | `command`, `cwd`, `notify` *(optional)* | Run a command in the background with **no time limit** (max 16 running at once). Sends a phone notification when it ends (automatic for jobs that ran 30 s or more; set `notify` to force on or off). Output goes to `~/.dibs/jobs/`. |
+| `job_status` | `id`, `tail_lines`, `offset`, `wait_seconds` *(optional)* | Check a background job and read its output. |
+| `stop_job` | `id`, `force` *(optional)* | Stop a background job. |
+| `list_jobs` | none | List background jobs. |
+| `notify` | `message`, `title` *(optional)* | Show a phone notification (Termux:API). |
+| `get_battery` | none | Battery percentage from `/sys/class/power_supply/battery/capacity`. |
+| `get_thermal` | none | Battery temperature in °C via `termux-battery-status` (Termux:API reports the battery, not the CPU). |
+| `sys_info` | none | `uname`, disk usage of `/data`, and memory usage. |
 | `debug_binary` | `binary_path`, `args` *(optional)* | Run a binary under `gdb` and return the backtrace on a crash. |
 
-> `get_battery`, `get_thermal` and `sys_info` read Android/Linux paths. On some devices these files may be unavailable or need different permissions.
+> `get_battery` and `sys_info` read Android/Linux paths. On some devices these may be unavailable or need different permissions. `notify` and `get_thermal` need the Termux:API app and `pkg install termux-api`.
 
 ## Bundled Extensions
+
+Extensions are extra tools loaded from the `extensions/` folder. The ones included in this repository:
 
 | Tool name | Source | Description |
 |---|---|---|
 | `get_time` | `extensions/time.cpp` | Current system date and time. |
-| `speak` | `extensions/speak.cpp` | Speak text aloud with `termux-tts-speak`. Args: `{text}`. |
-| `phone_toolkit` | `extensions/dibs_phone_toolkit.cpp` | Device info, battery, clipboard, notifications, camera, location and sensors via Termux:API. Call with `{"action": "help"}` to list actions. |
-| `vnc_control` | *(prebuilt `vnc_control.so` only)* | Control a remote VNC server: `get_resolution`, `screenshot`, `click`, `swipe`, `type`. Requires `libvncclient`. |
+| `speak` | `extensions/speak.cpp` | Speak text aloud with Termux text-to-speech. Args: `{text}`. |
+| `phone_toolkit` | `extensions/dibs_phone_toolkit.cpp` | Device info, battery, clipboard, notifications, camera, location and sensors via Termux:API. Actions: `device_info`, `battery`, `clipboard_get`, `clipboard_set`, `notify`, `camera`, `location`, `sensors`. Call with `{"action": "help"}` for examples. |
 | `send_notification` | `extensions/examples/notification.cpp` | Example extension. Sends an Android notification. |
 
 ## Writing an Extension
@@ -220,6 +290,7 @@ extern "C" const char* dibs_extension_exec(const char* args_json) {
 - **Always quote user input before putting it in a shell command.** See `speak.cpp` and `examples/notification.cpp` for a safe `shell_quote` helper.
 - Compile errors are printed to the server's stderr; a failed extension is skipped and the server keeps running.
 - To compile manually: `clang++ -std=c++17 -shared -fPIC -O2 hello.cpp -o hello.so`
+- Extensions run **inside the Dibs process** with full privileges. Only load code you trust.
 
 ## Returning Images from an Extension
 
@@ -239,10 +310,13 @@ Only `text` items and `image/*` items are accepted. See the `camera` action in `
 
 ## Testing the Server
 
+Every request needs the token. It is saved in `~/.dibs/token`.
+
 List the available tools:
 
 ```bash
-curl -s http://127.0.0.1:8080/mcp \
+TOKEN=$(cat ~/.dibs/token)
+curl -s http://127.0.0.1:8080/mcp/$TOKEN \
   -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
@@ -250,22 +324,36 @@ curl -s http://127.0.0.1:8080/mcp \
 Call a tool:
 
 ```bash
-curl -s http://127.0.0.1:8080/mcp \
+curl -s http://127.0.0.1:8080/mcp/$TOKEN \
   -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"uname -a"}}}'
 ```
+
+A request without the right token gets `401 Unauthorized`.
 
 ## Security
 
 Dibs is a remote-control tool by design. Treat it accordingly.
 
+**What Dibs does to protect you**
+
 - **Default bind is `127.0.0.1`.** Only apps on the same device can reach it.
-- **A token is always required** for network access or a public link (auto-generated if you don't pass one).
-- **In local mode there is no authentication.** Anyone who can reach the port can run arbitrary commands as your user, read and overwrite your files, and use the camera, clipboard and location through `phone_toolkit`.
-- **CORS is open (`*`)**, so a web page opened on the same device can talk to a local Dibs instance. Do not browse untrusted sites while Dibs runs unless you accept that.
+- **A token is always required**, locally and remotely. It is 64 hex characters from `/dev/urandom`, compared in constant time, and sent either in the URL path or as `Authorization: Bearer`.
+- **Brute-force throttling:** after 10 failed attempts within 60 seconds, Dibs answers `429` until the window clears.
+- **Browser requests are rejected.** Any request carrying an `Origin` header gets `403`, and no CORS headers are sent, so a web page cannot talk to Dibs.
+- **Host allow-list** against DNS rebinding: `localhost`, IP addresses, `*.trycloudflare.com`, and the hosts you configured with `--public-host` / `--ngrok-domain`.
+- **POST only.** Other methods on `/mcp` get `405`; requests need `Content-Type: application/json`; bodies are limited to 16 MB.
+- **Private files:** the token, config and job logs are created with mode `0600` in a `0700` folder.
+- **Safety guard** (always on, no setup): refuses a few catastrophic shell commands, namely recursive delete or recursive `chmod`/`chown` on `/`, your home, or system folders, `mkfs`, `dd` writing to a device, writes straight to disk devices, and fork bombs. It is a seatbelt, not a sandbox. Set `DIBS_ALLOW_DANGEROUS=1` to turn it off.
+
+**What you still need to know**
+
+- **Whoever has the token has your device:** arbitrary commands as your user, your files, and (with extensions) camera, clipboard and location. Treat the MCP URL like a password.
+- **Keep secrets out of Git.** The token, your tunnel tokens and your ngrok authtoken live outside this repository (`~/.dibs/`, ngrok's own config). Never commit them. If one leaks, rotate it: `./dibs --reset-token` for the Dibs token; revoke the tunnel token or ngrok authtoken in its dashboard.
+- The startup banner prints the full MCP URL, so do not share your terminal or screenshots of it.
 - **`fetch_url` does not verify TLS certificates.**
-- If you must expose it beyond localhost, put it behind an authenticated tunnel or reverse proxy (SSH tunnel, WireGuard, Tailscale, or an HTTPS proxy with a token). Do not enable network access on an untrusted network, since traffic is plain HTTP and the token could be sniffed.
-- Extensions run inside the Dibs process with full privileges. Only load code you trust.
+- LAN access is plain HTTP. Do not enable it on untrusted networks. If you must expose Dibs beyond localhost, prefer a tunnel (Cloudflare, ngrok), an SSH tunnel, WireGuard or Tailscale.
+- **Extensions run inside the Dibs process** with full privileges. Only load code you trust.
 
 ## Project Layout
 
@@ -284,7 +372,7 @@ dibs/
         └── notification.cpp      # example extension
 ```
 
-Compiled `.so` files and the `build/` directory are git-ignored.
+Compiled `.so` files, logs and the `build/` directory are git-ignored.
 
 ## License
 
