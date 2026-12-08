@@ -19,6 +19,7 @@ Dibs exposes your device to an AI client as a set of tools: run shell commands, 
 - [Configuration](#configuration)
 - [Remote Access](#remote-access)
 - [Built-in Tools](#built-in-tools)
+- [Goal Mode (dibs-claw)](#goal-mode-dibs-claw)
 - [Bundled Extensions](#bundled-extensions)
 - [Writing an Extension](#writing-an-extension)
 - [Returning Images from an Extension](#returning-images-from-an-extension)
@@ -52,6 +53,7 @@ Dibs exposes your device to an AI client as a set of tools: run shell commands, 
 | CMake ≥ 3.14 | Build system |
 | `git` + internet access | CMake downloads [cpp-httplib](https://github.com/yhirose/cpp-httplib) v0.15.3 on first configure |
 | [nlohmann-json](https://github.com/nlohmann/json) | JSON handling |
+| OpenSSL | HTTPS support for `fetch_url` (built into the bundled cpp-httplib when OpenSSL is found) |
 | `gdb` *(optional)* | Used by the `debug_binary` tool |
 | Termux:API app + `termux-api` package *(optional)* | Used by `notify`, `get_thermal`, `speak`, `phone_toolkit` |
 | `cloudflared` *(optional)* | Public link via Cloudflare |
@@ -60,13 +62,13 @@ Dibs exposes your device to an AI client as a set of tools: run shell commands, 
 **Termux**
 
 ```bash
-pkg install clang cmake git nlohmann-json termux-api gdb
+pkg install clang cmake git nlohmann-json openssl termux-api gdb
 ```
 
 **Debian / Ubuntu**
 
 ```bash
-sudo apt install build-essential clang cmake git nlohmann-json3-dev gdb
+sudo apt install build-essential clang cmake git nlohmann-json3-dev libssl-dev gdb
 ```
 
 ## Build
@@ -99,6 +101,7 @@ On start Dibs asks two questions (see [Remote Access](#remote-access)) and then 
   MCP URL     http://127.0.0.1:8080/mcp/<token>
   Token       <token>
   ──────────────────────────────────────────────────────
+  The MCP URL (with token) is for the AI client only.
 ```
 
 Point your MCP client at the **MCP URL**, token included. A token is generated automatically the first time and saved, so the URL stays the same on later runs.
@@ -152,7 +155,7 @@ All of them live in `~/.dibs/` (or `$DIBS_HOME`), are created with mode `0600` (
 |---|---|
 | `token` | The access token. |
 | `config.json` | `tunnel_token`, `public_host`, `ngrok_domain` (only if you set them). |
-| `jobs/` | Logs and metadata of background jobs. |
+| `jobs/` | Logs and metadata of background jobs. Finished jobs are deleted after 7 days. |
 
 ## Remote Access
 
@@ -213,7 +216,7 @@ The tunnel token is saved to `~/.dibs/config.json` (mode `0600`) so later runs o
    ./dibs --tunnel --ngrok-domain your-name.ngrok-free.dev
    ```
 
-The domain is saved to `~/.dibs/config.json`, and the link `https://your-name.ngrok-free.dev/mcp/<token>` never changes.
+On Termux, Dibs starts ngrok through `termux-chroot` automatically when it is installed. The domain is saved to `~/.dibs/config.json`, and the link `https://your-name.ngrok-free.dev/mcp/<token>` never changes.
 
 > **Keep the full link private.** Anyone who has it can control your device.
 
@@ -221,16 +224,16 @@ The domain is saved to `~/.dibs/config.json`, and the link `https://your-name.ng
 
 | Tool | Arguments | Description |
 |---|---|---|
-| `run_command` | `command` | Run a shell command (60 s timeout, stdout and stderr combined). Very long output is shortened, keeping the start and the end. |
-| `read_file` | `path`, `start_line`, `end_line`, `max_chars` *(optional)* | Read a file, or only a 1-based line range. Output is cut at `max_chars` (default 50000) and says how to continue. |
+| `run_command` | `command` | Run a shell command (60 s timeout, stdout and stderr combined). Very long output is shortened, keeping the first 10 KB and the last 30 KB. |
+| `read_file` | `path`, `start_line`, `end_line`, `max_chars` *(optional)* | Read a file, or only a 1-based line range. Output is cut at `max_chars` (default 50000, allowed 1000 to 500000) and says how to continue. |
 | `write_file` | `path`, `content` | Write (overwrite) a file. |
 | `edit_file` | `path`, `old_str`, `new_str`, `replace_all` *(optional)* | Replace exact text without rewriting the whole file. `old_str` must match exactly once unless `replace_all` is true. |
 | `list_dir` | `path` | List a directory. |
-| `find_files` | `pattern`, `path`, `max_depth`, `max_results` *(optional)* | Find files and folders by name pattern (for example `*.cpp`), case-insensitive. |
+| `find_files` | `pattern`, `path`, `max_depth`, `max_results` *(optional)* | Find files and folders by name pattern (for example `*.cpp`), case-insensitive. Defaults: `path` `.`, `max_depth` 10, `max_results` 200. |
 | `search_code` | `path`, `pattern` | Recursive `grep -rn`. |
-| `fetch_url` | `url` | HTTP/HTTPS GET (5 s connect, 10 s read timeout). |
+| `fetch_url` | `url` | HTTP/HTTPS GET (5 s connect, 10 s read timeout). Returns the body on status 200, otherwise an error. |
 | `start_job` | `command`, `cwd`, `notify` *(optional)* | Run a command in the background with **no time limit** (max 16 running at once). Sends a phone notification when it ends (automatic for jobs that ran 30 s or more; set `notify` to force on or off). Output goes to `~/.dibs/jobs/`. |
-| `job_status` | `id`, `tail_lines`, `offset`, `wait_seconds` *(optional)* | Check a background job and read its output. |
+| `job_status` | `id`, `tail_lines`, `offset`, `wait_seconds` *(optional)* | Check a background job and read its output. `tail_lines` defaults to 30 (max 500); `wait_seconds` waits up to 30 s for the job to finish. |
 | `stop_job` | `id`, `force` *(optional)* | Stop a background job. |
 | `list_jobs` | none | List background jobs. |
 | `notify` | `message`, `title` *(optional)* | Show a phone notification (Termux:API). |
@@ -239,18 +242,42 @@ The domain is saved to `~/.dibs/config.json`, and the link `https://your-name.ng
 | `sys_info` | none | `uname`, disk usage of `/data`, and memory usage. |
 | `debug_binary` | `binary_path`, `args` *(optional)* | Run a binary under `gdb` and return the backtrace on a crash. |
 
+Every tool above, and every extension tool, also accepts two optional arguments: `goal` and `max_steps`. They switch on [goal mode](#goal-mode-dibs-claw). There is no separate tool for it.
+
 > `get_battery` and `sys_info` read Android/Linux paths. On some devices these may be unavailable or need different permissions. `notify` and `get_thermal` need the Termux:API app and `pkg install termux-api`.
+
+## Goal Mode (dibs-claw)
+
+An MCP server only answers when it is called, so it cannot make your AI keep going by itself. Some AI clients stop after a single tool call and wait for you. Goal mode helps with that, with **no extra AI, no API key and no extra cost**: Dibs runs the tool normally and adds a short reminder at the end of the result, telling the AI to continue with the next tool or, on the last step, to stop and summarize.
+
+There is no extra tool for it. Add a `goal` to **any** tool call (built-in or extension):
+
+```json
+{"name": "run_command", "arguments": {"command": "grep -rn TODO .", "goal": "find every TODO in this repo and list them with file:line", "max_steps": 15}}
+```
+
+| Argument | Description |
+|---|---|
+| `goal` *(string)* | The task, in plain text. Pass the same text on every call of the task. When it is missing or empty, the call is a normal tool call with no reminder. |
+| `max_steps` *(integer, optional)* | Default 20, capped at 50. Dibs counts the calls that carry the same `goal`. On the last step the reminder says to stop and report. |
+
+What it does and does not do:
+
+- The reminder is only text at the end of the result. **The AI client still decides** whether to follow it, so it is a nudge, not a guarantee.
+- `goal` and `max_steps` are removed before the tool runs, so tools and extensions never see them.
+- Step counts are kept in memory only, per `goal` text, and are forgotten after an hour without calls or when Dibs restarts.
+- The [safety guard](#security) works exactly as in a normal call.
 
 ## Bundled Extensions
 
-Extensions are extra tools loaded from the `extensions/` folder. The ones included in this repository:
+Extensions are extra tools loaded from the top level of the `extensions/` folder. The ones included in this repository:
 
 | Tool name | Source | Description |
 |---|---|---|
 | `get_time` | `extensions/time.cpp` | Current system date and time. |
 | `speak` | `extensions/speak.cpp` | Speak text aloud with Termux text-to-speech. Args: `{text}`. |
 | `phone_toolkit` | `extensions/dibs_phone_toolkit.cpp` | Device info, battery, clipboard, notifications, camera, location and sensors via Termux:API. Actions: `device_info`, `battery`, `clipboard_get`, `clipboard_set`, `notify`, `camera`, `location`, `sensors`. Call with `{"action": "help"}` for examples. |
-| `send_notification` | `extensions/examples/notification.cpp` | Example extension. Sends an Android notification. |
+| `send_notification` | `extensions/examples/notification.cpp` | Example extension. Sends an Android notification. It is not loaded by default: Dibs does not scan subfolders, so copy it up into `extensions/` to use it. |
 
 ## Writing an Extension
 
@@ -344,9 +371,9 @@ Dibs is a remote-control tool by design. Treat it accordingly.
 - **Brute-force throttling:** after 10 failed attempts within 60 seconds, Dibs answers `429` until the window clears.
 - **Browser requests are rejected.** Any request carrying an `Origin` header gets `403`, and no CORS headers are sent, so a web page cannot talk to Dibs.
 - **Host allow-list** against DNS rebinding: `localhost`, IP addresses, `*.trycloudflare.com`, and the hosts you configured with `--public-host` / `--ngrok-domain`.
-- **POST only.** Other methods on `/mcp` get `405`; requests need `Content-Type: application/json`; bodies are limited to 16 MB.
+- **POST only.** Other methods on `/mcp` get `405`; a missing `Content-Type: application/json` gets `415`; bodies are limited to 16 MB; any other path gets `404`.
 - **Private files:** the token, config and job logs are created with mode `0600` in a `0700` folder.
-- **Safety guard** (always on, no setup): refuses a few catastrophic shell commands, namely recursive delete or recursive `chmod`/`chown` on `/`, your home, or system folders, `mkfs`, `dd` writing to a device, writes straight to disk devices, and fork bombs. It is a seatbelt, not a sandbox. Set `DIBS_ALLOW_DANGEROUS=1` to turn it off.
+- **Safety guard** (always on, no setup): refuses a few catastrophic shell commands, namely recursive delete or recursive `chmod`/`chown`/`chgrp` on `/`, your home, or system folders, `mkfs`, `dd` writing to a device, writes straight to disk devices, and fork bombs. It checks `run_command` and `start_job` only, not extensions or `write_file`. It is a seatbelt, not a sandbox. Set `DIBS_ALLOW_DANGEROUS=1` to turn it off.
 
 **What you still need to know**
 

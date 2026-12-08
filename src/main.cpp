@@ -362,7 +362,11 @@ static std::string fetch_url(const std::string& url) {
     httplib::Client cli(protocol + host);
     cli.set_connection_timeout(5, 0);
     cli.set_read_timeout(10, 0);
+#ifdef CPPHTTPLIB_OPENSSL_SUPPORT
     cli.enable_server_certificate_verification(false);
+#else
+    if (protocol == "https://") return "Error: this build of Dibs has no HTTPS support (install OpenSSL and rebuild).";
+#endif
     auto res = cli.Get(path.c_str());
     if (res && res->status == 200) return res->body;
     return "Error: Failed to fetch URL.";
@@ -862,6 +866,41 @@ static bool is_destructive_command(const std::string& cmd) {
     return false;
 }
 
+// ============================================================================
+// Goal mode ("dibs-claw"): keeps the AI that is already connected working.
+// No external AI and no API key: when a tool call carries a "goal", the result
+// ends with a short reminder telling the AI to keep going (or to stop and
+// summarize once max_steps is reached). The AI decides; Dibs only nudges.
+// ============================================================================
+
+struct GoalState { int step = 0; std::chrono::steady_clock::time_point last; };
+static std::mutex goal_mutex;
+static std::map<std::string, GoalState> goal_states;
+
+static std::string goal_footer(const std::string& goal, int max_steps, bool is_error) {
+    int step = 0;
+    {
+        std::lock_guard<std::mutex> lock(goal_mutex);
+        const auto now = std::chrono::steady_clock::now();
+        for (auto it = goal_states.begin(); it != goal_states.end();) {
+            if (now - it->second.last > std::chrono::hours(1)) it = goal_states.erase(it); else ++it;
+        }
+        if (goal_states.size() >= 64 && !goal_states.count(goal)) goal_states.erase(goal_states.begin());
+        GoalState& st = goal_states[goal];
+        st.step += 1;
+        st.last = now;
+        step = st.step;
+        if (step >= max_steps) goal_states.erase(goal);
+    }
+    const std::string label = "[dibs] Goal mode, step " + std::to_string(std::min(step, max_steps)) + "/" + std::to_string(max_steps);
+    if (step >= max_steps)
+        return "\n\n" + label + ": step limit reached. Do not call more tools. Tell the user what is done and what is left.";
+    return "\n\n" + label + ". Goal: " + goal + "\n" +
+           (is_error ? "This step failed: fix it or try another way. " : "") +
+           "If the goal is not finished yet, continue now: call the next tool (pass the same \"goal\" again) "
+           "without asking the user. When it is finished, stop and give the user a short summary.";
+}
+
 static json process_mcp_request(const json& req) {
     if (!req.is_object() || !req.contains("method") || !req["method"].is_string()) {
         return {{"jsonrpc", "2.0"}, {"id", req.value("id", json(nullptr))}, {"error", {{"code", -32600}, {"message", "Invalid Request"}}}};
@@ -919,6 +958,16 @@ static json process_mcp_request(const json& req) {
             {"inputSchema", {{"type", "object"}, {"properties", {{"message", {{"type", "string"}}}, {"title", {{"type", "string"}}}}}, {"required", json::array({"message"})}}}});
 
         for (const auto& ext : loaded_extensions) tools.push_back(tool_definition(ext.name, ext.description));
+
+        // Every tool also accepts these 2 optional params (goal mode, see goal_footer above).
+        static const json goal_params = {
+            {"goal", {{"type", "string"}, {"description", "Optional. Long-task mode: the result of this call ends with a reminder to keep going toward this goal. Pass the same goal on every call of the task."}}},
+            {"max_steps", {{"type", "integer"}, {"description", "Optional. Step cap for goal mode (default 20, max 50)."}}}
+        };
+        for (auto& t : tools)
+            for (auto it = goal_params.begin(); it != goal_params.end(); ++it)
+                t["inputSchema"]["properties"][it.key()] = it.value();
+
         response["result"] = {{"tools", tools}};
         return response;
     }
@@ -929,7 +978,17 @@ static json process_mcp_request(const json& req) {
                 return {{"jsonrpc", "2.0"}, {"id", id}, {"error", {{"code", -32602}, {"message", "Invalid params"}}}};
             const auto& params = req["params"];
             const std::string tool_name = params["name"].get<std::string>();
-            const json args = params.value("arguments", json::object());
+            json call_args = params.value("arguments", json::object());
+
+            // Goal mode: take "goal" / "max_steps" out so tools never see them.
+            std::string goal; int goal_max_steps = 20;
+            if (call_args.is_object()) {
+                if (call_args.contains("goal") && call_args["goal"].is_string()) goal = call_args["goal"].get<std::string>();
+                goal_max_steps = static_cast<int>(std::min<long long>(std::max<long long>(get_int_arg(call_args, "max_steps", 20), 1), 50));
+                call_args.erase("goal"); call_args.erase("max_steps");
+            }
+            const json args = call_args;
+
             std::string result_text; json content; bool is_error = false; bool extension_found = false;
 
             const bool blocked = (tool_name == "run_command" || tool_name == "start_job") &&
@@ -1004,6 +1063,8 @@ static json process_mcp_request(const json& req) {
                 if (!extension_found) return {{"jsonrpc", "2.0"}, {"id", id}, {"error", {{"code", -32601}, {"message", "Tool not found: " + tool_name}}}};
             }
             if (content.is_null()) content = text_content(result_text);
+            if (!goal.empty() && content.is_array())
+                content.push_back({{"type", "text"}, {"text", utf8_clean(goal_footer(goal, goal_max_steps, is_error))}});
             response["result"] = {{"content", content}};
             if (is_error) response["result"]["isError"] = true;
             return response;
