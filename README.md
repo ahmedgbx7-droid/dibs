@@ -16,6 +16,7 @@ Dibs exposes your device to an AI client as a set of tools: run shell commands, 
 - [Requirements](#requirements)
 - [Build](#build)
 - [Run](#run)
+- [Terminal Control Panel](#terminal-control-panel)
 - [Configuration](#configuration)
 - [Remote Access](#remote-access)
 - [Built-in Tools](#built-in-tools)
@@ -42,7 +43,10 @@ Dibs exposes your device to an AI client as a set of tools: run shell commands, 
 - **Phone notifications:** a `notify` tool, plus an automatic notification when a long background job finishes.
 - **Public link in one step:** optional Cloudflare quick tunnel, Cloudflare named tunnel, or ngrok static domain.
 - **Safety guard:** refuses a few catastrophic shell commands (see [Security](#security)).
-- **Auto-compiling extensions:** drop a `.cpp` file into `extensions/`, and Dibs builds and loads it at startup. Rebuilds happen only when the source is newer than the `.so`.
+- **Auto-compiling extensions:** drop a `.cpp` file into `extensions/`, and Dibs builds and loads it. Rebuilds happen only when the source is newer than the `.so`.
+- **Live extensions (no restart):** Dibs rescans `extensions/` every few seconds. New or edited extensions are built and loaded while Dibs runs, and deleted ones are removed.
+- **Terminal control panel:** type commands in the Dibs window to see connected AIs, list tools, turn tools on or off, manage extensions and jobs.
+- **One-command start:** `./run.sh` builds Dibs when needed and starts it.
 - **Image results:** extensions can return images (for example a camera photo or a screenshot) to the AI client.
 
 ## Requirements
@@ -83,11 +87,21 @@ make
 
 ## Run
 
-Run the binary from the `build/` directory so the default extensions path (`../extensions`) resolves correctly:
+The easiest way is the start script. It builds Dibs first when the program is missing or the source changed, then starts it:
 
 ```bash
-./dibs
+./run.sh              # build if needed, then start
+./run.sh --rebuild    # force a rebuild, then start
+./run.sh --local      # any Dibs option is passed straight through
 ```
+
+If `cmake` or a compiler is missing, the script tells you what to install. You can also start the binary yourself:
+
+```bash
+./build/dibs
+```
+
+The default extensions folder is the `extensions/` folder next to the `build/` folder, wherever you start Dibs from. Set `DIBS_EXTENSIONS_DIR` to use another folder.
 
 On start Dibs asks two questions (see [Remote Access](#remote-access)) and then prints a status block:
 
@@ -106,6 +120,32 @@ On start Dibs asks two questions (see [Remote Access](#remote-access)) and then 
 
 Point your MCP client at the **MCP URL**, token included. A token is generated automatically the first time and saved, so the URL stays the same on later runs.
 
+## Terminal Control Panel
+
+When Dibs runs in an interactive terminal, you can type commands in the same window after the status block:
+
+| Command | What it does |
+|---|---|
+| `help` | List the commands. |
+| `status` | Summary: version, uptime, network, active AIs, extensions, tools off, jobs. |
+| `ai` | AIs that talked to Dibs in the last hour (name, IP, last seen). A filled dot means active in the last 5 minutes. |
+| `tools` | All tools, on or off. |
+| `disable <tool>` / `enable <tool>` | Hide a tool from the AI and refuse calls to it, or turn it back on. The choice is saved across restarts. |
+| `ext` | Extensions currently loaded. |
+| `ext reload` | Rescan the extensions folder now. |
+| `jobs` | Background jobs. |
+| `stop <id>` | Stop a background job. |
+| `link` | Show the MCP links. |
+| `token` | Show the access token. |
+| `quit` | Stop Dibs. |
+
+Notes:
+
+- MCP has no permanent connection, so `ai` lists clients by their recent requests (name from `initialize`, plus IP), not by a live link. Entries disappear after an hour without activity.
+- The panel appears only in an interactive terminal. If you start Dibs with `nohup` or in the background, it runs as a plain server without the panel.
+- An AI client sees a newly loaded or enabled tool the next time it calls `tools/list`. You may need to refresh the connector on the AI side.
+- Deleting only the `.so` file of an extension makes Dibs rebuild it from the `.cpp`. To remove an extension, delete both files.
+
 ## Configuration
 
 Everything is optional. Settings come from environment variables, command-line flags, or the saved config file. `dibs --help` lists all flags.
@@ -118,7 +158,7 @@ Everything is optional. Settings come from environment variables, command-line f
 | `DIBS_PORT` | `8080` | Port to listen on. |
 | `DIBS_TOKEN` | *(auto-generated)* | Your own access secret (minimum 16 characters). |
 | `DIBS_HOME` | `~/.dibs` | Where Dibs keeps its token, config and job logs. |
-| `DIBS_EXTENSIONS_DIR` | `../extensions` | Folder scanned for extensions. |
+| `DIBS_EXTENSIONS_DIR` | `extensions/` next to `build/` | Folder scanned for extensions. |
 | `DIBS_CXX` | `clang++` | Compiler used to build extensions (for example `g++`). |
 | `DIBS_TUNNEL_TOKEN` | none | Cloudflare named-tunnel token (see [Remote Access](#remote-access)). |
 | `DIBS_PUBLIC_HOST` | none | Hostname of that Cloudflare named tunnel. |
@@ -155,6 +195,7 @@ All of them live in `~/.dibs/` (or `$DIBS_HOME`), are created with mode `0600` (
 |---|---|
 | `token` | The access token. |
 | `config.json` | `tunnel_token`, `public_host`, `ngrok_domain` (only if you set them). |
+| `disabled_tools.json` | Tools you turned off in the [control panel](#terminal-control-panel). Kept across restarts. |
 | `jobs/` | Logs and metadata of background jobs. Finished jobs are deleted after 7 days. |
 
 ## Remote Access
@@ -270,7 +311,7 @@ What it does and does not do:
 
 ## Bundled Extensions
 
-Extensions are extra tools loaded from the top level of the `extensions/` folder. The ones included in this repository:
+Extensions are extra tools loaded from the top level of the `extensions/` folder. Dibs rescans the folder every few seconds, so you can add, edit or delete extensions while Dibs is running. A file that fails to compile is not retried until it changes. The ones included in this repository:
 
 | Tool name | Source | Description |
 |---|---|---|
@@ -391,6 +432,7 @@ dibs/
 ├── CMakeLists.txt
 ├── LICENSE
 ├── README.md
+├── run.sh                        # build if needed, then start
 ├── src/
 │   └── main.cpp                  # MCP server and built-in tools
 └── extensions/

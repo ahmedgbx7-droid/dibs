@@ -33,6 +33,7 @@
 #include <atomic>
 #include <limits>
 #include <fnmatch.h>
+#include <set>
 
 using json = nlohmann::json;
 namespace fs = std::filesystem;
@@ -48,9 +49,25 @@ struct Extension {
     std::string description;
     const char* (*exec)(const char* args_json) = nullptr;
     void* handle = nullptr;
+    std::string source;   // path of the .so file in the extensions folder
+    long long stamp = 0;  // modification time of that file when it was loaded
 };
 
+// Extensions can now appear, change and disappear while Dibs runs, so every access goes through ext_mutex.
+static std::mutex ext_mutex;
 static std::vector<Extension> loaded_extensions;
+
+static std::vector<Extension> extensions_snapshot() {
+    std::lock_guard<std::mutex> lock(ext_mutex);
+    return loaded_extensions;
+}
+
+static long long file_stamp(const fs::path& p) {
+    std::error_code ec;
+    const auto t = fs::last_write_time(p, ec);
+    if (ec) return 0;
+    return static_cast<long long>(t.time_since_epoch().count());
+}
 
 static std::string shell_quote(const std::string& value) {
     std::string out = "'";
@@ -66,7 +83,10 @@ static bool valid_tool_name(const std::string& name) {
     });
 }
 
-static void auto_compile_extensions(const fs::path& dir) {
+// A file that failed to compile is not retried until it changes (the watcher scans every few seconds).
+static std::map<std::string, long long> failed_builds;
+
+static void auto_compile_extensions(const fs::path& dir, bool quiet = false) {
     const char* compiler_env = std::getenv("DIBS_CXX");
     const std::string compiler = (compiler_env && *compiler_env) ? compiler_env : "clang++";
     std::error_code ec;
@@ -86,8 +106,12 @@ static void auto_compile_extensions(const fs::path& dir) {
             }
         }
         if (!needs_build) {
-            std::cerr << "[Dibs] Extension up to date: " << cpp_path.filename().string() << std::endl;
+            if (!quiet) std::cerr << "[Dibs] Extension up to date: " << cpp_path.filename().string() << std::endl;
             continue;
+        }
+        {
+            const auto bad = failed_builds.find(cpp_path.string());
+            if (bad != failed_builds.end() && bad->second == file_stamp(cpp_path)) continue;
         }
         fs::path temp_so = so_path; temp_so += ".tmp";
         std::cerr << "[Dibs] Compiling: " << cpp_path.filename().string() << "..." << std::endl;
@@ -104,39 +128,142 @@ static void auto_compile_extensions(const fs::path& dir) {
             else std::cerr << "[Dibs] Compiled: " << cpp_path.filename().string() << std::endl;
         } else {
             std::cerr << "[Dibs] Compilation failed for " << cpp_path.filename().string() << std::endl;
+            failed_builds[cpp_path.string()] = file_stamp(cpp_path);
             fs::remove(temp_so, ec);
         }
     }
 }
 
-static void load_extensions() {
+static fs::path dibs_home();
+
+// Default: the "extensions" folder next to the build folder, wherever Dibs is started from.
+static fs::path extensions_dir() {
     const char* custom_dir = std::getenv("DIBS_EXTENSIONS_DIR");
-    const fs::path dir = (custom_dir && *custom_dir) ? fs::path(custom_dir) : fs::path("../extensions");
+    if (custom_dir && *custom_dir) return fs::path(custom_dir);
     std::error_code ec;
-    if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return;
-    auto_compile_extensions(dir);
+    const fs::path exe = fs::read_symlink("/proc/self/exe", ec);
+    if (!ec) {
+        const fs::path guess = exe.parent_path().parent_path() / "extensions";
+        if (fs::is_directory(guess, ec)) return guess;
+    }
+    return fs::path("../extensions");
+}
+
+// A .so that could not be loaded is not retried until the file changes.
+static std::map<std::string, long long> bad_loads;
+
+// Loads new or changed .so files and forgets removed ones. Safe to call while Dibs is serving.
+static bool scan_extensions(const fs::path& dir) {
+    std::error_code ec;
+    bool changed = false;
+    std::vector<fs::path> sos;
     for (const auto& entry : fs::directory_iterator(dir, ec)) {
         if (ec) break;
-        if (!entry.is_regular_file() || entry.path().extension() != ".so") continue;
+        if (entry.is_regular_file(ec) && entry.path().extension() == ".so") sos.push_back(entry.path());
+    }
+    {
+        std::lock_guard<std::mutex> lock(ext_mutex);
+        for (auto it = loaded_extensions.begin(); it != loaded_extensions.end();) {
+            if (!fs::exists(it->source, ec)) {
+                std::cerr << "[Dibs] Extension removed: " << it->name << std::endl;
+                it = loaded_extensions.erase(it);  // the library stays loaded on purpose: a call may still be running
+                changed = true;
+            } else ++it;
+        }
+    }
+    for (const auto& so : sos) {
+        const std::string src = so.string();
+        const long long stamp = file_stamp(so);
+        {
+            std::lock_guard<std::mutex> lock(ext_mutex);
+            bool same = false;
+            for (const auto& e : loaded_extensions) if (e.source == src && e.stamp == stamp) { same = true; break; }
+            if (same) continue;
+        }
+        const auto bad = bad_loads.find(src);
+        if (bad != bad_loads.end() && bad->second == stamp) continue;
+
+        // dlopen hands back the old library for a path it already loaded, so load a uniquely named copy.
+        const fs::path cache = dibs_home() / "ext-cache";
+        fs::create_directories(cache, ec);
+        const fs::path copy = cache / (so.stem().string() + "-" + std::to_string(stamp) + ".so");
+        fs::copy_file(so, copy, fs::copy_options::overwrite_existing, ec);
+        if (ec) { ec.clear(); continue; }
         dlerror();
-        void* handle = dlopen(entry.path().c_str(), RTLD_NOW | RTLD_LOCAL);
-        if (!handle) continue;
+        void* handle = dlopen(copy.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!handle) {
+            const char* why = dlerror();
+            std::cerr << "[Dibs] Could not load " << so.filename().string() << ": " << (why ? why : "unknown error") << std::endl;
+            bad_loads[src] = stamp;
+            continue;
+        }
         using name_fn_t = const char* (*)();
         using desc_fn_t = const char* (*)();
         using exec_fn_t = const char* (*)(const char*);
         auto name_fn = reinterpret_cast<name_fn_t>(dlsym(handle, "dibs_extension_name"));
         auto desc_fn = reinterpret_cast<desc_fn_t>(dlsym(handle, "dibs_extension_desc"));
         auto exec_fn = reinterpret_cast<exec_fn_t>(dlsym(handle, "dibs_extension_exec"));
-        if (!name_fn || !desc_fn || !exec_fn) { dlclose(handle); continue; }
-        try {
-            std::string name(name_fn());
-            std::string description(desc_fn());
-            if (valid_tool_name(name)) {
-                loaded_extensions.push_back({std::move(name), std::move(description), exec_fn, handle});
-                std::cerr << "[Dibs] Loaded extension: " << loaded_extensions.back().name << std::endl;
-            } else { dlclose(handle); }
-        } catch (...) { dlclose(handle); }
+        std::string name, description;
+        bool ok = name_fn && desc_fn && exec_fn;
+        if (ok) {
+            try {
+                const char* n = name_fn();
+                const char* d = desc_fn();
+                if (n && d) { name = n; description = d; ok = valid_tool_name(name); }
+                else ok = false;
+            } catch (...) { ok = false; }
+        }
+        if (!ok) { dlclose(handle); bad_loads[src] = stamp; continue; }
+
+        std::string verb = "Loaded";
+        {
+            std::lock_guard<std::mutex> lock(ext_mutex);
+            bool duplicate = false, replaced = false;
+            for (const auto& e : loaded_extensions) if (e.source != src && e.name == name) duplicate = true;
+            if (duplicate) {
+                std::cerr << "[Dibs] Skipped " << so.filename().string() << ": tool name '" << name << "' is already used." << std::endl;
+                dlclose(handle);
+                bad_loads[src] = stamp;
+                continue;
+            }
+            Extension fresh{name, description, exec_fn, handle, src, stamp};
+            for (auto& e : loaded_extensions) {
+                if (e.source == src) { e = fresh; replaced = true; break; }  // the old library stays loaded on purpose
+            }
+            if (replaced) verb = "Reloaded"; else loaded_extensions.push_back(fresh);
+        }
+        changed = true;
+        std::cerr << "[Dibs] " << verb << " extension: " << name << std::endl;
     }
+    return changed;
+}
+
+static std::atomic<bool> ext_rescan_now{false};
+
+// Runs for the whole life of Dibs: builds and loads extensions that appear or change, without a restart.
+// The AI sees a new tool the next time it asks for the tool list.
+static void extension_watcher(fs::path dir) {
+    for (;;) {
+        for (int i = 0; i < 6 && !ext_rescan_now.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        ext_rescan_now = false;
+        try {
+            std::error_code ec;
+            if (!fs::is_directory(dir, ec)) continue;
+            auto_compile_extensions(dir, true);
+            scan_extensions(dir);
+        } catch (...) {}
+    }
+}
+
+static void load_extensions() {
+    const fs::path dir = extensions_dir();
+    std::error_code ec;
+    fs::remove_all(dibs_home() / "ext-cache", ec);
+    if (fs::is_directory(dir, ec)) {
+        auto_compile_extensions(dir);
+        scan_extensions(dir);
+    }
+    std::thread(extension_watcher, dir).detach();
 }
 
 // ============================================================================
@@ -773,6 +900,69 @@ static bool parse_extension_mcp_result(const std::string& raw, json& content, bo
     } catch (...) { return false; }
 }
 
+// ============================================================================
+// Tool switches and client tracking (used by the terminal panel)
+// ============================================================================
+
+static std::mutex disabled_mutex;
+static std::set<std::string> disabled_tools;
+
+static fs::path disabled_file() { return dibs_home() / "disabled_tools.json"; }
+
+static bool tool_disabled(const std::string& name) {
+    std::lock_guard<std::mutex> lock(disabled_mutex);
+    return disabled_tools.count(name) > 0;
+}
+
+// Call with disabled_mutex held.
+static void save_disabled_tools() {
+    json arr = json::array();
+    for (const auto& n : disabled_tools) arr.push_back(n);
+    write_private_file(disabled_file(), arr.dump() + "\n");
+}
+
+static void load_disabled_tools() {
+    std::ifstream in(disabled_file());
+    if (!in) return;
+    try {
+        const json arr = json::parse(in);
+        std::lock_guard<std::mutex> lock(disabled_mutex);
+        if (arr.is_array()) for (const auto& v : arr) if (v.is_string()) disabled_tools.insert(v.get<std::string>());
+    } catch (...) {}
+}
+
+// MCP over HTTP has no permanent connection, so a "connected AI" is a client that talked to Dibs recently.
+struct ClientInfo { std::string name, ip, agent; long long first = 0, last = 0, calls = 0; };
+static std::mutex clients_mutex;
+static std::map<std::string, ClientInfo> clients;
+
+static void note_client(const httplib::Request& req, const json& request) {
+    try {
+        std::string ip = req.get_header_value("CF-Connecting-IP");
+        if (ip.empty()) ip = req.get_header_value("X-Forwarded-For");
+        if (ip.empty()) ip = req.remote_addr;
+        const std::string agent = truncate_utf8(req.get_header_value("User-Agent"), 60);
+        const std::string key = ip + "|" + agent;
+        const long long now = unix_now();
+        std::lock_guard<std::mutex> lock(clients_mutex);
+        for (auto it = clients.begin(); it != clients.end();) {
+            if (now - it->second.last > 3600) it = clients.erase(it); else ++it;
+        }
+        if (clients.size() >= 64 && !clients.count(key)) return;
+        ClientInfo& c = clients[key];
+        if (c.first == 0) { c.first = now; c.ip = ip; c.agent = agent; }
+        c.last = now;
+        if (!request.is_object() || !request.contains("method") || !request["method"].is_string()) return;
+        const std::string method = request["method"].get<std::string>();
+        if (method == "tools/call") ++c.calls;
+        if (method == "initialize" && request.contains("params") && request["params"].is_object()) {
+            const json& ci = request["params"].contains("clientInfo") ? request["params"]["clientInfo"] : json();
+            if (ci.is_object() && ci.contains("name") && ci["name"].is_string())
+                c.name = truncate_utf8(ci["name"].get<std::string>(), 40);
+        }
+    } catch (...) {}
+}
+
 static json tool_definition(const std::string& name, const std::string& description) {
     return {
         {"name", name},
@@ -957,7 +1147,7 @@ static json process_mcp_request(const json& req) {
         tools.push_back({{"name", "notify"}, {"description", "Show a notification on the phone (Termux:API)."},
             {"inputSchema", {{"type", "object"}, {"properties", {{"message", {{"type", "string"}}}, {"title", {{"type", "string"}}}}}, {"required", json::array({"message"})}}}});
 
-        for (const auto& ext : loaded_extensions) tools.push_back(tool_definition(ext.name, ext.description));
+        for (const auto& ext : extensions_snapshot()) tools.push_back(tool_definition(ext.name, ext.description));
 
         // Every tool also accepts these 2 optional params (goal mode, see goal_footer above).
         static const json goal_params = {
@@ -967,6 +1157,12 @@ static json process_mcp_request(const json& req) {
         for (auto& t : tools)
             for (auto it = goal_params.begin(); it != goal_params.end(); ++it)
                 t["inputSchema"]["properties"][it.key()] = it.value();
+
+        {
+            json visible = json::array();
+            for (auto& t : tools) if (!tool_disabled(t.value("name", std::string()))) visible.push_back(t);
+            tools = std::move(visible);
+        }
 
         response["result"] = {{"tools", tools}};
         return response;
@@ -995,7 +1191,11 @@ static json process_mcp_request(const json& req) {
                                  args.contains("command") && args["command"].is_string() &&
                                  is_destructive_command(args["command"].get<std::string>());
 
-            if (blocked) {
+            if (tool_disabled(tool_name)) {
+                result_text = "Tool '" + tool_name + "' is turned off in the Dibs terminal panel (type: enable " + tool_name + ").";
+                is_error = true;
+            }
+            else if (blocked) {
                 result_text = "Blocked by Dibs safety guard: this command looks destructive (it could wipe the system or a disk). "
                               "Use a more specific path if this was intentional.";
                 is_error = true;
@@ -1048,7 +1248,8 @@ static json process_mcp_request(const json& req) {
                     is_error = true;
                 }
             } else {
-                for (const auto& ext : loaded_extensions) {
+                const auto exts = extensions_snapshot();
+                for (const auto& ext : exts) {
                     if (tool_name == ext.name) {
                         extension_found = true;
                         const char* ext_result = ext.exec(args.dump().c_str());
@@ -1308,8 +1509,12 @@ static void ui_row(const std::string& label, const std::string& value) {
     std::cout << "  " << std::left << std::setw(12) << label << value << "\n";
 }
 
+static std::mutex link_mutex;
+static std::string public_link_value;  // last public link printed, for the panel's "link" command
+
 static void print_public_link(const std::string& url, bool fixed) {
     std::lock_guard<std::mutex> lock(out_mutex);
+    { std::lock_guard<std::mutex> l(link_mutex); public_link_value = url; }
     std::cout << "\n  ● Public link " << (fixed ? "(fixed, never changes)" : "(changes every run)") << "\n"
               << "    " << url << "\n";
     if (!fixed) std::cout << "    Tip: for a fixed link use --ngrok-domain <domain> (see --help)\n";
@@ -1477,6 +1682,173 @@ static std::string env_string(const char* name) {
 }
 
 // ============================================================================
+// Terminal control panel
+//   Type commands in the terminal where Dibs runs. No UI, just a prompt, so it stays light.
+// ============================================================================
+
+static const char* const BUILTIN_TOOLS[] = {
+    "run_command", "read_file", "write_file", "list_dir", "fetch_url", "get_battery", "sys_info",
+    "search_code", "debug_binary", "get_thermal", "start_job", "job_status", "stop_job", "list_jobs",
+    "edit_file", "find_files", "notify"};
+
+static std::atomic<long long> started_at{0};
+
+struct PanelContext {
+    const Settings* st;
+    std::string host;
+    int port;
+    bool remote;
+    bool tunnel;
+};
+
+static std::vector<std::string> split_words(const std::string& line) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (char ch : line) {
+        if (std::isspace(static_cast<unsigned char>(ch))) { if (!cur.empty()) { out.push_back(cur); cur.clear(); } }
+        else cur += ch;
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+static bool tool_exists(const std::string& name) {
+    for (const char* b : BUILTIN_TOOLS) if (name == b) return true;
+    for (const auto& e : extensions_snapshot()) if (e.name == name) return true;
+    return false;
+}
+
+static void panel_help() {
+    std::cout <<
+        "  status              Dibs summary\n"
+        "  ai                  AIs that talked to Dibs recently\n"
+        "  tools               all tools, on or off\n"
+        "  enable <tool>       turn a tool on\n"
+        "  disable <tool>      turn a tool off (the AI can no longer see or use it)\n"
+        "  ext                 extensions loaded from the extensions folder\n"
+        "  ext reload          rescan the extensions folder now\n"
+        "  jobs                background jobs\n"
+        "  stop <id>           stop a background job\n"
+        "  link                MCP links\n"
+        "  token               show the access token\n"
+        "  quit                stop Dibs\n";
+}
+
+static void panel_status(const PanelContext& ctx) {
+    size_t running = 0, active_ai = 0, off = 0;
+    {
+        std::lock_guard<std::mutex> lock(jobs_mutex);
+        for (const auto& kv : jobs) if (kv.second.state == "running") ++running;
+    }
+    {
+        std::lock_guard<std::mutex> lock(clients_mutex);
+        const long long now = unix_now();
+        for (const auto& kv : clients) if (now - kv.second.last < 300) ++active_ai;
+    }
+    {
+        std::lock_guard<std::mutex> lock(disabled_mutex);
+        off = disabled_tools.size();
+    }
+    ui_row("Version", DIBS_VERSION);
+    ui_row("Uptime", format_duration(unix_now() - started_at.load()));
+    ui_row("Network", ctx.remote ? "ON   (devices on your Wi-Fi)" : "OFF  (this device only)");
+    ui_row("AIs", std::to_string(active_ai) + " active in the last 5 minutes");
+    ui_row("Extensions", std::to_string(extensions_snapshot().size()));
+    ui_row("Tools off", std::to_string(off));
+    ui_row("Jobs", std::to_string(running) + " running");
+}
+
+static void panel_ai() {
+    std::lock_guard<std::mutex> lock(clients_mutex);
+    if (clients.empty()) { std::cout << "  No AI has talked to Dibs yet.\n"; return; }
+    const long long now = unix_now();
+    for (const auto& kv : clients) {
+        const ClientInfo& c = kv.second;
+        const bool active = now - c.last < 300;
+        std::cout << "  " << (active ? "●" : "○") << " " << (c.name.empty() ? "(unknown)" : c.name)
+                  << "  " << c.ip << "  last " << format_duration(now - c.last) << " ago  calls " << c.calls << "\n";
+        if (!c.agent.empty()) std::cout << "      " << c.agent << "\n";
+    }
+    std::cout << "  ● = active in the last 5 minutes\n";
+}
+
+static void panel_tools() {
+    const auto line = [](const std::string& n) {
+        std::cout << "  " << (tool_disabled(n) ? "[off] " : "[on]  ") << n << "\n";
+    };
+    std::cout << "  Built-in:\n";
+    for (const char* b : BUILTIN_TOOLS) line(b);
+    const auto exts = extensions_snapshot();
+    if (!exts.empty()) { std::cout << "  Extensions:\n"; for (const auto& e : exts) line(e.name); }
+}
+
+static void panel_ext() {
+    const auto exts = extensions_snapshot();
+    if (exts.empty()) { std::cout << "  No extensions loaded.\n"; return; }
+    for (const auto& e : exts)
+        std::cout << "  " << e.name << "  (" << fs::path(e.source).filename().string() << ")\n";
+}
+
+static void panel_link(const PanelContext& ctx) {
+    std::cout << "  Local:   http://" << ctx.host << ":" << ctx.port << "/mcp/" << ctx.st->token << "\n";
+    std::lock_guard<std::mutex> lock(link_mutex);
+    if (!public_link_value.empty()) std::cout << "  Public:  " << public_link_value << "\n";
+    else if (ctx.tunnel) std::cout << "  Public:  (tunnel is still starting)\n";
+    std::cout << "  Keep these private - they give full control of this device.\n";
+}
+
+static void panel_switch(const std::string& name, bool on) {
+    std::lock_guard<std::mutex> lock(disabled_mutex);
+    if (on) {
+        if (!disabled_tools.erase(name)) { std::cout << "  '" << name << "' is not turned off.\n"; return; }
+    } else {
+        if (!tool_exists(name)) { std::cout << "  No tool named '" << name << "'. Type: tools\n"; return; }
+        disabled_tools.insert(name);
+    }
+    save_disabled_tools();
+    std::cout << "  " << name << " is now " << (on ? "ON" : "OFF") << "\n";
+}
+
+static void run_panel(const PanelContext& ctx, httplib::Server& svr, std::thread& server_thread) {
+    {
+        std::lock_guard<std::mutex> lock(out_mutex);
+        std::cout << "  Control panel ready. Type 'help' for commands.\n" << std::flush;
+    }
+    std::string line;
+    for (;;) {
+        { std::lock_guard<std::mutex> lock(out_mutex); std::cout << "dibs> " << std::flush; }
+        if (!std::getline(std::cin, line)) { std::cout << "\n"; svr.stop(); server_thread.join(); return; }
+        const auto w = split_words(line);
+        if (w.empty()) continue;
+        const std::string cmd = to_lower(w[0]);
+        if (cmd == "quit" || cmd == "exit" || cmd == "q") { svr.stop(); server_thread.join(); return; }
+
+        std::lock_guard<std::mutex> lock(out_mutex);
+        if (cmd == "help" || cmd == "?") panel_help();
+        else if (cmd == "status") panel_status(ctx);
+        else if (cmd == "ai") panel_ai();
+        else if (cmd == "tools") panel_tools();
+        else if (cmd == "enable" || cmd == "disable") {
+            if (w.size() < 2) std::cout << "  Usage: " << cmd << " <tool>   (see: tools)\n";
+            else panel_switch(w[1], cmd == "enable");
+        }
+        else if (cmd == "ext") {
+            if (w.size() > 1 && to_lower(w[1]) == "reload") { ext_rescan_now = true; std::cout << "  Rescanning the extensions folder...\n"; }
+            else panel_ext();
+        }
+        else if (cmd == "jobs") std::cout << job_list();
+        else if (cmd == "stop") {
+            if (w.size() < 2) std::cout << "  Usage: stop <job id>   (see: jobs)\n";
+            else { bool err = false; const json a = {{"id", w[1]}}; std::cout << "  " << job_stop(a, err) << "\n"; }
+        }
+        else if (cmd == "link") panel_link(ctx);
+        else if (cmd == "token") std::cout << "  " << ctx.st->token << "\n";
+        else std::cout << "  Unknown command '" << cmd << "'. Type 'help'.\n";
+        std::cout << std::flush;
+    }
+}
+
+// ============================================================================
 // main
 // ============================================================================
 
@@ -1549,6 +1921,7 @@ int main(int argc, char** argv) {
         st.token = load_or_create_token(rotate_token);
     }
 
+    load_disabled_tools();
     load_extensions();
     jobs_init();
 
@@ -1571,6 +1944,7 @@ int main(int argc, char** argv) {
             if (req.get_header_value("Content-Type").rfind("application/json", 0) != 0) { reject(415, "Content-Type must be application/json"); return; }
             try {
                 const json request = json::parse(req.body);
+                note_client(req, request);
                 const json response = process_mcp_request(request);
                 if (response.is_null()) { res.status = 202; res.set_content("", "application/json"); return; }
                 res.set_content(response.dump(), "application/json");
@@ -1615,9 +1989,20 @@ int main(int argc, char** argv) {
 
     if (want_tunnel == 1) start_tunnel(port, st);
 
-    if (!svr_http.listen(host.c_str(), port)) {
-        std::cerr << "[Dibs] Failed to bind " << host << ":" << port << std::endl;
-        return 1;
+    started_at = unix_now();
+    // The server runs in its own thread so the main thread can read panel commands.
+    std::thread server_thread([&svr_http, host, port]() {
+        if (!svr_http.listen(host.c_str(), port)) {
+            std::cerr << "[Dibs] Failed to bind " << host << ":" << port << std::endl;
+            stop_tunnel();
+            _exit(1);
+        }
+    });
+    if (interactive) {
+        const PanelContext ctx{&st, shown_host, port, remote, want_tunnel == 1};
+        run_panel(ctx, svr_http, server_thread);
+    } else {
+        server_thread.join();  // started in the background (no terminal): just serve
     }
     return 0;
 }
