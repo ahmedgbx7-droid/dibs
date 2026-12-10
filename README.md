@@ -46,7 +46,7 @@ Dibs exposes your device to an AI client as a set of tools: run shell commands, 
 - **Auto-compiling extensions:** drop a `.cpp` file into `extensions/`, and Dibs builds and loads it. Rebuilds happen only when the source is newer than the `.so`.
 - **Live extensions (no restart):** Dibs rescans `extensions/` every few seconds. New or edited extensions are built and loaded while Dibs runs, and deleted ones are removed.
 - **Terminal control panel:** type commands in the Dibs window to see connected AIs, list tools, turn tools on or off, manage extensions and jobs.
-- **One-command start:** `./run.sh` builds Dibs when needed and starts it.
+- **One-command start:** `./run.sh` builds Dibs when needed and starts it. `./run.sh --setup` installs the required packages first.
 - **Image results:** extensions can return images (for example a camera photo or a screenshot) to the AI client.
 
 ## Requirements
@@ -91,11 +91,12 @@ The easiest way is the start script. It builds Dibs first when the program is mi
 
 ```bash
 ./run.sh              # build if needed, then start
+./run.sh --setup      # install the needed packages first (Termux or Debian/Ubuntu), then build and start
 ./run.sh --rebuild    # force a rebuild, then start
 ./run.sh --local      # any Dibs option is passed straight through
 ```
 
-If `cmake` or a compiler is missing, the script tells you what to install. You can also start the binary yourself:
+If `cmake` or a compiler is missing, the script tells you to run `./run.sh --setup`, which installs the packages with `pkg` (Termux) or `apt-get` (Debian/Ubuntu, using `sudo` when needed). You can also start the binary yourself:
 
 ```bash
 ./build/dibs
