@@ -85,6 +85,12 @@ cmake ..
 make
 ```
 
+The build needs no network access: [cpp-httplib](https://github.com/yhirose/cpp-httplib) is bundled in `third_party/`. Pass `-DDIBS_USE_SYSTEM_HTTPLIB=ON` to use a system copy instead.
+
+### Install as a package
+
+`sudo cmake --install build` (or `cmake --install build` with your own `-DCMAKE_INSTALL_PREFIX`) installs `bin/dibs` and the bundled extensions into `share/dibs/extensions`. When Dibs runs from an installed location, it keeps your extensions in `~/.dibs/extensions` and copies the bundled ones there on first run. A recipe for a Termux package is in [`packaging/termux`](packaging/termux).
+
 ## Run
 
 The easiest way is the start script. It builds Dibs first when the program is missing or the source changed, then starts it:
@@ -434,6 +440,8 @@ dibs/
 ├── LICENSE
 ├── README.md
 ├── run.sh                        # build if needed, then start
+├── third_party/httplib/          # bundled cpp-httplib (MIT)
+├── packaging/termux/             # Termux package recipe
 ├── src/
 │   └── main.cpp                  # MCP server and built-in tools
 └── extensions/

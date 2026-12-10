@@ -145,6 +145,20 @@ static fs::path extensions_dir() {
     if (!ec) {
         const fs::path guess = exe.parent_path().parent_path() / "extensions";
         if (fs::is_directory(guess, ec)) return guess;
+        // Installed as a package (<prefix>/bin/dibs): keep your own extensions in ~/.dibs/extensions
+        // and copy the bundled ones (<prefix>/share/dibs/extensions) there on first run.
+        const fs::path bundled = exe.parent_path().parent_path() / "share" / "dibs" / "extensions";
+        if (fs::is_directory(bundled, ec)) {
+            const fs::path user_dir = dibs_home() / "extensions";
+            if (!fs::exists(user_dir, ec)) {
+                fs::create_directories(user_dir, ec);
+                for (const auto& entry : fs::directory_iterator(bundled, ec)) {
+                    if (entry.is_regular_file(ec) && entry.path().extension() == ".cpp")
+                        fs::copy_file(entry.path(), user_dir / entry.path().filename(), ec);
+                }
+            }
+            return user_dir;
+        }
     }
     return fs::path("../extensions");
 }
