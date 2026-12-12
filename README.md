@@ -114,7 +114,7 @@ On start Dibs asks two questions (see [Remote Access](#remote-access)) and then 
 
 ```
   ──────────────────────────────────────────────────────
-  Dibs v1.3.5
+  Dibs v1.3.6
   ──────────────────────────────────────────────────────
   Status      ● running
   Network     OFF  (this device only)
@@ -205,6 +205,8 @@ All of them live in `~/.dibs/` (or `$DIBS_HOME`), are created with mode `0600` (
 | `disabled_tools.json` | Tools you turned off in the [control panel](#terminal-control-panel). Kept across restarts. |
 | `jobs/` | Logs and metadata of background jobs. Finished jobs are deleted after 7 days. |
 
+Dibs refuses to follow symlinks for these files and folders. A `token` or `config.json` that is a symlink, belongs to another user, or is readable by group/others is ignored (a new token is generated, the config is not loaded), so fix the permissions with `chmod 600` or delete the file.
+
 ## Remote Access
 
 By default Dibs only listens on `127.0.0.1` (this device). When you start it in a terminal it asks two questions:
@@ -279,7 +281,7 @@ On Termux, Dibs starts ngrok through `termux-chroot` automatically when it is in
 | `list_dir` | `path` | List a directory. |
 | `find_files` | `pattern`, `path`, `max_depth`, `max_results` *(optional)* | Find files and folders by name pattern (for example `*.cpp`), case-insensitive. Defaults: `path` `.`, `max_depth` 10, `max_results` 200. |
 | `search_code` | `path`, `pattern` | Recursive `grep -rn`. |
-| `fetch_url` | `url` | HTTP/HTTPS GET (5 s connect, 10 s read timeout). Returns the body on status 200, otherwise an error. |
+| `fetch_url` | `url` | HTTP/HTTPS GET (5 s connect, 10 s read timeout). Returns the body on status 200, otherwise an error. Only `http://` and `https://` URLs to public hosts are allowed (see [Security](#security)), TLS certificates are verified, and the response is capped at 4 MiB. |
 | `start_job` | `command`, `cwd`, `notify` *(optional)* | Run a command in the background with **no time limit** (max 16 running at once). Sends a phone notification when it ends (automatic for jobs that ran 30 s or more; set `notify` to force on or off). Output goes to `~/.dibs/jobs/`. |
 | `job_status` | `id`, `tail_lines`, `offset`, `wait_seconds` *(optional)* | Check a background job and read its output. `tail_lines` defaults to 30 (max 500); `wait_seconds` waits up to 30 s for the job to finish. |
 | `stop_job` | `id`, `force` *(optional)* | Stop a background job. |
@@ -288,7 +290,7 @@ On Termux, Dibs starts ngrok through `termux-chroot` automatically when it is in
 | `get_battery` | none | Battery percentage from `/sys/class/power_supply/battery/capacity`. |
 | `get_thermal` | none | Battery temperature in °C via `termux-battery-status` (Termux:API reports the battery, not the CPU). |
 | `sys_info` | none | `uname`, disk usage of `/data`, and memory usage. |
-| `debug_binary` | `binary_path`, `args` *(optional)* | Run a binary under `gdb` and return the backtrace on a crash. |
+| `debug_binary` | `binary_path`, `args` *(optional)* | Run a binary under `gdb` and return the backtrace on a crash. `args` is split into plain words (quotes and backslashes work); shell operators, pipes and expansions are not interpreted. |
 
 Every tool above, and every extension tool, also accepts two optional arguments: `goal` and `max_steps`. They switch on [goal mode](#goal-mode-dibs-claw). There is no separate tool for it.
 
@@ -318,7 +320,9 @@ What it does and does not do:
 
 ## Bundled Extensions
 
-Extensions are extra tools loaded from the top level of the `extensions/` folder. Dibs rescans the folder every few seconds, so you can add, edit or delete extensions while Dibs is running. A file that fails to compile is not retried until it changes. The ones included in this repository:
+Extensions are extra tools loaded from the top level of the `extensions/` folder. Dibs rescans the folder every few seconds, so you can add, edit or delete extensions while Dibs is running. A file that fails to compile is not retried until it changes.
+
+Extensions are native code, so Dibs only loads them from a real folder (not a symlink) that is not writable by group or others, and only regular files (not symlinks) with the same restriction. If the folder is unsafe, Dibs prints `Refusing extensions directory` and loads nothing; if a single file is unsafe, that file is skipped, or unloaded if it was already running. Fix it with `chmod go-w extensions extensions/*`. The ones included in this repository:
 
 | Tool name | Source | Description |
 |---|---|---|
@@ -416,11 +420,15 @@ Dibs is a remote-control tool by design. Treat it accordingly.
 
 - **Default bind is `127.0.0.1`.** Only apps on the same device can reach it.
 - **A token is always required**, locally and remotely. It is 64 hex characters from `/dev/urandom`, compared in constant time, and sent either in the URL path or as `Authorization: Bearer`.
-- **Brute-force throttling:** after 10 failed attempts within 60 seconds, Dibs answers `429` until the window clears.
+- **Brute-force throttling:** after 10 failed attempts within 60 seconds from the same client address, Dibs answers `429` to that address until the window clears. Other clients are not locked out by someone else's bad guesses.
 - **Browser requests are rejected.** Any request carrying an `Origin` header gets `403`, and no CORS headers are sent, so a web page cannot talk to Dibs.
 - **Host allow-list** against DNS rebinding: `localhost`, IP addresses, `*.trycloudflare.com`, and the hosts you configured with `--public-host` / `--ngrok-domain`.
-- **POST only.** Other methods on `/mcp` get `405`; a missing `Content-Type: application/json` gets `415`; bodies are limited to 16 MB; any other path gets `404`.
-- **Private files:** the token, config and job logs are created with mode `0600` in a `0700` folder.
+- **POST only.** Other methods on `/mcp` get `405`; a `Content-Type` other than `application/json` (parameters such as `; charset=utf-8` are fine) gets `415`; bodies are limited to 16 MB; any other path gets `404`.
+- **Private files:** the token, config and job logs are created with mode `0600` in a `0700` folder, without following symlinks. A token or config file with unsafe ownership or permissions is not used.
+- **Extensions are loaded only from a safe folder:** a real directory that group and others cannot write to, and only regular files with the same property (see [Bundled Extensions](#bundled-extensions)). Compiled copies are cached in a private `0700` folder.
+- **`fetch_url` is limited to the public internet.** Only `http`/`https`, no credentials in the URL, and the host must resolve to a public address: loopback, private (RFC 1918), link-local, carrier-grade NAT, multicast, unique-local IPv6, 6to4/NAT64 and the usual cloud metadata names (`localhost`, `*.local`, `*.internal`) are refused. TLS certificates are verified and the response is capped at 4 MiB.
+- **`debug_binary` does not go through a shell** for its `args`: they are split into words and each one is quoted.
+- **Safe file writes:** `edit_file` writes to a unique temporary file created with `mkstemp`, flushes it to disk and renames it over the original, keeping the original file mode.
 - **Safety guard** (always on, no setup): refuses a few catastrophic shell commands, namely recursive delete or recursive `chmod`/`chown`/`chgrp` on `/`, your home, or system folders, `mkfs`, `dd` writing to a device, writes straight to disk devices, and fork bombs. It checks `run_command` and `start_job` only, not extensions or `write_file`. It is a seatbelt, not a sandbox. Set `DIBS_ALLOW_DANGEROUS=1` to turn it off.
 
 **What you still need to know**
@@ -428,7 +436,6 @@ Dibs is a remote-control tool by design. Treat it accordingly.
 - **Whoever has the token has your device:** arbitrary commands as your user, your files, and (with extensions) camera, clipboard and location. Treat the MCP URL like a password.
 - **Keep secrets out of Git.** The token, your tunnel tokens and your ngrok authtoken live outside this repository (`~/.dibs/`, ngrok's own config). Never commit them. If one leaks, rotate it: `./dibs --reset-token` for the Dibs token; revoke the tunnel token or ngrok authtoken in its dashboard.
 - The startup banner prints the full MCP URL, so do not share your terminal or screenshots of it.
-- **`fetch_url` does not verify TLS certificates.**
 - LAN access is plain HTTP. Do not enable it on untrusted networks. If you must expose Dibs beyond localhost, prefer a tunnel (Cloudflare, ngrok), an SSH tunnel, WireGuard or Tailscale.
 - **Extensions run inside the Dibs process** with full privileges. Only load code you trust.
 

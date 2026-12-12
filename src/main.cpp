@@ -34,11 +34,15 @@
 #include <limits>
 #include <fnmatch.h>
 #include <set>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <sys/socket.h>
+#include <cstdint>
 
 using json = nlohmann::json;
 namespace fs = std::filesystem;
 
-static constexpr const char* DIBS_VERSION = "1.3.5";
+static constexpr const char* DIBS_VERSION = "1.3.6";
 
 // ============================================================================
 // Extensions
@@ -76,6 +80,20 @@ static std::string shell_quote(const std::string& value) {
     return out;
 }
 
+// Extensions are native code executed inside Dibs. Only load source/binaries from
+// a real, non-symlink directory that is not writable by group/other users.
+static bool secure_extensions_directory(const fs::path& dir) {
+    struct stat st{};
+    if (::lstat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) return false;
+    return (st.st_mode & 0022) == 0;
+}
+
+static bool secure_extension_file(const fs::path& path) {
+    struct stat st{};
+    if (::lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || S_ISLNK(st.st_mode)) return false;
+    return (st.st_mode & 0022) == 0;
+}
+
 static bool valid_tool_name(const std::string& name) {
     if (name.empty()) return false;
     return std::all_of(name.begin(), name.end(), [](unsigned char c) {
@@ -87,12 +105,16 @@ static bool valid_tool_name(const std::string& name) {
 static std::map<std::string, long long> failed_builds;
 
 static void auto_compile_extensions(const fs::path& dir, bool quiet = false) {
+    if (!secure_extensions_directory(dir)) {
+        std::cerr << "[Dibs] Refusing extensions directory: unsafe permissions or symlink." << std::endl;
+        return;
+    }
     const char* compiler_env = std::getenv("DIBS_CXX");
     const std::string compiler = (compiler_env && *compiler_env) ? compiler_env : "clang++";
     std::error_code ec;
     for (const auto& entry : fs::directory_iterator(dir, ec)) {
         if (ec) continue;
-        if (!entry.is_regular_file() || entry.path().extension() != ".cpp") continue;
+        if (entry.path().extension() != ".cpp" || !secure_extension_file(entry.path())) continue;
         const fs::path cpp_path = entry.path();
         fs::path so_path = cpp_path; so_path.replace_extension(".so");
         bool needs_build = !fs::exists(so_path);
@@ -168,18 +190,24 @@ static std::map<std::string, long long> bad_loads;
 
 // Loads new or changed .so files and forgets removed ones. Safe to call while Dibs is serving.
 static bool scan_extensions(const fs::path& dir) {
+    if (!secure_extensions_directory(dir)) {
+        std::cerr << "[Dibs] Refusing to load extensions from an unsafe directory." << std::endl;
+        std::lock_guard<std::mutex> lock(ext_mutex);
+        loaded_extensions.clear();
+        return false;
+    }
     std::error_code ec;
     bool changed = false;
     std::vector<fs::path> sos;
     for (const auto& entry : fs::directory_iterator(dir, ec)) {
         if (ec) break;
-        if (entry.is_regular_file(ec) && entry.path().extension() == ".so") sos.push_back(entry.path());
+        if (entry.path().extension() == ".so" && secure_extension_file(entry.path())) sos.push_back(entry.path());
     }
     {
         std::lock_guard<std::mutex> lock(ext_mutex);
         for (auto it = loaded_extensions.begin(); it != loaded_extensions.end();) {
-            if (!fs::exists(it->source, ec)) {
-                std::cerr << "[Dibs] Extension removed: " << it->name << std::endl;
+            if (!secure_extension_file(it->source)) {
+                std::cerr << "[Dibs] Extension removed or rejected as unsafe: " << it->name << std::endl;
                 it = loaded_extensions.erase(it);  // the library stays loaded on purpose: a call may still be running
                 changed = true;
             } else ++it;
@@ -200,8 +228,16 @@ static bool scan_extensions(const fs::path& dir) {
         // dlopen hands back the old library for a path it already loaded, so load a uniquely named copy.
         const fs::path cache = dibs_home() / "ext-cache";
         fs::create_directories(cache, ec);
+        if (ec) continue;
+        struct stat cache_st{};
+        if (::lstat(cache.c_str(), &cache_st) != 0 || !S_ISDIR(cache_st.st_mode) || S_ISLNK(cache_st.st_mode)) continue;
+        if (::chmod(cache.c_str(), 0700) != 0) continue;
+        if (::lstat(cache.c_str(), &cache_st) != 0 || !S_ISDIR(cache_st.st_mode) || S_ISLNK(cache_st.st_mode) ||
+            (cache_st.st_mode & 0077) != 0) continue;
         const fs::path copy = cache / (so.stem().string() + "-" + std::to_string(stamp) + ".so");
-        fs::copy_file(so, copy, fs::copy_options::overwrite_existing, ec);
+        fs::remove(copy, ec);
+        ec.clear();
+        fs::copy_file(so, copy, ec);
         if (ec) { ec.clear(); continue; }
         dlerror();
         void* handle = dlopen(copy.c_str(), RTLD_NOW | RTLD_LOCAL);
@@ -438,21 +474,67 @@ static std::string edit_file(const json& args, bool& is_error) {
 
     struct stat st{};
     const bool have_mode = ::stat(target.c_str(), &st) == 0;
-    const std::string tmp = target + ".dibs-tmp";
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f.is_open()) { is_error = true; return "Error: Could not write next to the file (permission?)."; }
-        f << out;
-        f.flush();
-        if (!f.good()) { f.close(); std::remove(tmp.c_str()); is_error = true; return "Error: Failed while writing file."; }
+    std::string tmp_template = target + ".dibs-tmp-XXXXXX";
+    std::vector<char> tmp_name(tmp_template.begin(), tmp_template.end());
+    tmp_name.push_back('\0');
+    const int tmp_fd = ::mkstemp(tmp_name.data());
+    if (tmp_fd < 0) { is_error = true; return "Error: Could not write next to the file (permission?)."; }
+    const std::string tmp(tmp_name.data());
+    if (have_mode) ::fchmod(tmp_fd, st.st_mode & 07777);
+    size_t written = 0;
+    bool write_ok = true;
+    while (written < out.size()) {
+        const ssize_t n = ::write(tmp_fd, out.data() + written, out.size() - written);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { write_ok = false; break; }
+        written += static_cast<size_t>(n);
     }
-    if (have_mode) chmod(tmp.c_str(), st.st_mode & 07777);
+    if (write_ok && ::fsync(tmp_fd) != 0) write_ok = false;
+    if (::close(tmp_fd) != 0) write_ok = false;
+    if (!write_ok) {
+        std::remove(tmp.c_str());
+        is_error = true; return "Error: Failed while writing file.";
+    }
     if (std::rename(tmp.c_str(), target.c_str()) != 0) {
         std::remove(tmp.c_str());
         is_error = true; return "Error: Could not replace the file.";
     }
     return "Edited " + path + " (first change at line " + std::to_string(line_no) + "): " +
            std::to_string(replace_all ? count : 1) + " replacement(s).";
+}
+
+// Parse the debug_binary "args" string as ordinary command-line words.
+// Quotes and backslash escapes are supported; shell expansion/operators are not.
+static bool split_debug_args(const std::string& input, std::vector<std::string>& output) {
+    if (input.size() > 65536) return false;
+    std::string current;
+    bool single = false, dbl = false, escaped = false, started = false;
+    for (char ch : input) {
+        if (escaped) { current += ch; escaped = false; started = true; continue; }
+        if (ch == '\\' && !single) { escaped = true; started = true; continue; }
+        if (ch == '\'' && !dbl) { single = !single; started = true; continue; }
+        if (ch == '"' && !single) { dbl = !dbl; started = true; continue; }
+        if (std::isspace(static_cast<unsigned char>(ch)) && !single && !dbl) {
+            if (started) { output.push_back(current); current.clear(); started = false; }
+            continue;
+        }
+        current += ch;
+        started = true;
+    }
+    if (escaped || single || dbl) return false;
+    if (started) output.push_back(current);
+    return output.size() <= 256;
+}
+
+static std::string debug_binary(const std::string& binary_path, const std::string& raw_args) {
+    if (binary_path.empty() || binary_path.size() > 4096)
+        return "Error: invalid binary_path.";
+    std::vector<std::string> args;
+    if (!split_debug_args(raw_args, args))
+        return "Error: invalid args (unclosed quote, trailing escape, or too many arguments).";
+    std::string command = "gdb -batch -ex run -ex bt --args " + shell_quote(binary_path);
+    for (const auto& arg : args) command += " " + shell_quote(arg);
+    return exec_command(command);
 }
 
 static std::string find_files(const std::string& root, const std::string& pattern, long long max_depth, long long max_results) {
@@ -493,23 +575,136 @@ static std::string find_files(const std::string& root, const std::string& patter
     return out;
 }
 
+static bool public_fetch_address(const sockaddr* address) {
+    if (!address) return false;
+    if (address->sa_family == AF_INET) {
+        const auto* a = reinterpret_cast<const sockaddr_in*>(address);
+        const uint32_t ip = ntohl(a->sin_addr.s_addr);
+        const unsigned int first = (ip >> 24) & 0xff;
+        const unsigned int second = (ip >> 16) & 0xff;
+        if (first == 0 || first == 10 || first == 127 || first >= 224) return false;
+        if (first == 100 && second >= 64 && second <= 127) return false;
+        if (first == 169 && second == 254) return false;
+        if (first == 172 && second >= 16 && second <= 31) return false;
+        if (first == 192 && (second == 0 || second == 168)) return false;
+        if (first == 198 && (second == 18 || second == 19 || second == 51)) return false;
+        if (first == 203 && second == 0) return false;
+        return true;
+    }
+    if (address->sa_family == AF_INET6) {
+        const auto* a = reinterpret_cast<const sockaddr_in6*>(address);
+        const unsigned char* b = a->sin6_addr.s6_addr;
+        static const unsigned char zero[16] = {};
+        if (std::memcmp(b, zero, 16) == 0) return false; // unspecified
+        static const unsigned char loopback[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
+        if (std::memcmp(b, loopback, 16) == 0) return false;
+        // IPv4-mapped IPv6: apply the IPv4 policy to the mapped address.
+        static const unsigned char mapped_prefix[12] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff};
+        if (std::memcmp(b, mapped_prefix, 12) == 0) {
+            sockaddr_in v4{}; v4.sin_family = AF_INET;
+            std::memcpy(&v4.sin_addr, b + 12, 4);
+            return public_fetch_address(reinterpret_cast<const sockaddr*>(&v4));
+        }
+        // Reject IPv4-compatible, local-use, link-local, multicast and
+        // transition addresses that can tunnel to otherwise-private targets.
+        if (std::memcmp(b, zero, 12) == 0) return false;
+        if ((b[0] & 0xfe) == 0xfc) return false; // unique-local
+        if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80) return false; // link-local
+        if (b[0] == 0xff) return false; // multicast
+        if (b[0] == 0x20 && b[1] == 0x02) return false; // 6to4
+        if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b) return false; // NAT64
+        // Documentation-only and special-purpose IPv6 ranges.
+        if (b[0] == 0x20 && b[1] == 0x01 &&
+            (b[2] == 0x0d || (b[2] == 0x00 && b[3] <= 0x01))) return false;
+        return true;
+    }
+    return false;
+}
+
+static bool fetch_host_is_public(const std::string& authority) {
+    std::string host = authority;
+    if (host.empty() || host.find('@') != std::string::npos) return false; // no URL credentials
+    if (host.front() == '[') {
+        const size_t close = host.find(']');
+        if (close == std::string::npos) return false;
+        host = host.substr(1, close - 1);
+    } else {
+        const size_t first_colon = host.find(':');
+        const size_t last_colon = host.rfind(':');
+        if (first_colon != std::string::npos && first_colon == last_colon) {
+            const std::string port = host.substr(last_colon + 1);
+            if (!port.empty() && std::all_of(port.begin(), port.end(), [](unsigned char c) { return std::isdigit(c); }))
+                host.resize(last_colon);
+        }
+    }
+    if (host.empty()) return false;
+    std::string lowered = host;
+    std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const auto has_suffix = [](const std::string& value, const std::string& suffix) {
+        return value.size() >= suffix.size() &&
+               value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
+    };
+    if (lowered == "localhost" || has_suffix(lowered, ".localhost") ||
+        has_suffix(lowered, ".local") || has_suffix(lowered, ".internal") ||
+        lowered == "metadata.google.internal") return false;
+
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* results = nullptr;
+    if (getaddrinfo(host.c_str(), nullptr, &hints, &results) != 0 || !results) return false;
+    bool found = false, safe = true;
+    for (addrinfo* it = results; it; it = it->ai_next) {
+        found = true;
+        if (!public_fetch_address(it->ai_addr)) { safe = false; break; }
+    }
+    freeaddrinfo(results);
+    return found && safe;
+}
+
 static std::string fetch_url(const std::string& url) {
-    std::string protocol = "http://", host = url;
-    if (url.rfind("https://", 0) == 0) { protocol = "https://"; host = url.substr(8); }
-    else if (url.rfind("http://", 0) == 0) { host = url.substr(7); }
-    size_t slash_pos = host.find('/');
-    std::string path = "/";
-    if (slash_pos != std::string::npos) { path = host.substr(slash_pos); host = host.substr(0, slash_pos); }
-    httplib::Client cli(protocol + host);
+    std::string protocol;
+    if (url.rfind("https://", 0) == 0) protocol = "https://";
+    else if (url.rfind("http://", 0) == 0) protocol = "http://";
+    else return "Error: only HTTP and HTTPS URLs are allowed.";
+
+    std::string rest = url.substr(protocol.size());
+    const size_t fragment = rest.find('#');
+    if (fragment != std::string::npos) rest.resize(fragment);
+    const size_t path_pos = rest.find_first_of("/?");
+    std::string authority = path_pos == std::string::npos ? rest : rest.substr(0, path_pos);
+    std::string path = path_pos == std::string::npos ? "/" : rest.substr(path_pos);
+    if (!path.empty() && path[0] == '?') path = "/" + path;
+    if (authority.empty() || !fetch_host_is_public(authority))
+        return "Error: URL host is invalid or resolves to a private/reserved network address.";
+
+    httplib::Client cli(protocol + authority);
     cli.set_connection_timeout(5, 0);
     cli.set_read_timeout(10, 0);
+    cli.set_write_timeout(10, 0);
 #ifdef CPPHTTPLIB_OPENSSL_SUPPORT
-    cli.enable_server_certificate_verification(false);
+    cli.enable_server_certificate_verification(true);
 #else
     if (protocol == "https://") return "Error: this build of Dibs has no HTTPS support (install OpenSSL and rebuild).";
 #endif
-    auto res = cli.Get(path.c_str());
-    if (res && res->status == 200) return res->body;
+    // cpp-httplib applies set_payload_max_length() to Server, not Client.
+    // Use a bounded response receiver so oversized remote bodies are stopped
+    // while downloading instead of being buffered without a limit.
+    std::string response_body;
+    bool response_too_large = false;
+    auto res = cli.Get(path.c_str(), httplib::Headers{},
+        [&](const char* data, size_t data_length) {
+            constexpr size_t MAX_RESPONSE = 4 * 1024 * 1024;
+            if (data_length > MAX_RESPONSE - response_body.size()) {
+                response_too_large = true;
+                return false;
+            }
+            response_body.append(data, data_length);
+            return true;
+        });
+    if (response_too_large) return "Error: URL response exceeds the 4 MiB limit.";
+    if (res && res->status == 200) return response_body;
     return "Error: Failed to fetch URL.";
 }
 
@@ -1248,7 +1443,7 @@ static json process_mcp_request(const json& req) {
             }
             else if (tool_name == "sys_info") result_text = exec_command("uname -a && df -h /data && free -h");
             else if (tool_name == "search_code") result_text = exec_command("grep -rn " + shell_quote(args["pattern"].get<std::string>()) + " " + shell_quote(args["path"].get<std::string>()));
-            else if (tool_name == "debug_binary") result_text = exec_command("gdb -batch -ex run -ex bt --args " + shell_quote(args["binary_path"].get<std::string>()) + " " + args.value("args", ""));
+            else if (tool_name == "debug_binary") result_text = debug_binary(args["binary_path"].get<std::string>(), args.value("args", std::string()));
             else if (tool_name == "get_thermal") {
                 // Termux:API only reports the battery temperature, not the CPU temperature.
                 const std::string raw = exec_command("timeout 15s termux-battery-status");
@@ -1340,9 +1535,19 @@ static bool is_loopback(const std::string& host) {
 static bool write_private_file(const fs::path& p, const std::string& data) {
     std::error_code ec;
     fs::create_directories(p.parent_path(), ec);
-    chmod(p.parent_path().c_str(), 0700);
-    const int fd = open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (ec) return false;
+    struct stat parent_st{};
+    if (::lstat(p.parent_path().c_str(), &parent_st) != 0 ||
+        !S_ISDIR(parent_st.st_mode) || S_ISLNK(parent_st.st_mode)) return false;
+    if (::chmod(p.parent_path().c_str(), 0700) != 0) return false;
+    int flags = O_WRONLY | O_CREAT | O_TRUNC;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    const int fd = open(p.c_str(), flags, 0600);
     if (fd < 0) return false;
+    struct stat file_st{};
+    if (fstat(fd, &file_st) != 0 || !S_ISREG(file_st.st_mode)) { close(fd); return false; }
     fchmod(fd, 0600);
     size_t off = 0;
     while (off < data.size()) {
@@ -1374,11 +1579,18 @@ static std::string generate_token() {
 static std::string load_or_create_token(bool rotate) {
     const fs::path p = dibs_home() / "token";
     if (!rotate) {
-        std::ifstream in(p);
-        std::string t;
-        if (in && std::getline(in, t)) {
-            t = trim(t);
-            if (t.size() >= 32) return t;
+        struct stat token_st{};
+        const bool safe_token_file = ::lstat(p.c_str(), &token_st) == 0 &&
+                                     S_ISREG(token_st.st_mode) &&
+                                     token_st.st_uid == geteuid() &&
+                                     (token_st.st_mode & 0077) == 0;
+        if (safe_token_file) {
+            std::ifstream in(p);
+            std::string t;
+            if (in && std::getline(in, t)) {
+                t = trim(t);
+                if (t.size() >= 32) return t;
+            }
         }
     }
     const std::string t = generate_token();
@@ -1388,7 +1600,11 @@ static std::string load_or_create_token(bool rotate) {
 }
 
 static void load_settings_file(Settings& s) {
-    std::ifstream in(dibs_home() / "config.json");
+    const fs::path config_path = dibs_home() / "config.json";
+    struct stat config_st{};
+    if (::lstat(config_path.c_str(), &config_st) != 0 || !S_ISREG(config_st.st_mode) ||
+        config_st.st_uid != geteuid() || (config_st.st_mode & 0077) != 0) return;
+    std::ifstream in(config_path);
     if (!in) return;
     try {
         const json j = json::parse(in);
@@ -1448,18 +1664,25 @@ static bool host_allowed(const std::string& raw_host, const Settings& s) {
 }
 
 static std::mutex fail_mutex;
-static std::deque<std::chrono::steady_clock::time_point> fail_times;
+static std::map<std::string, std::deque<std::chrono::steady_clock::time_point>> fail_times;
 
-static bool too_many_failures() {
+// Rate-limit each peer separately. A global counter lets one remote host lock
+// every legitimate Dibs client out by sending ten bad tokens.
+static bool too_many_failures(const std::string& peer) {
     std::lock_guard<std::mutex> lock(fail_mutex);
     const auto now = std::chrono::steady_clock::now();
-    while (!fail_times.empty() && now - fail_times.front() > std::chrono::seconds(60)) fail_times.pop_front();
-    return fail_times.size() >= 10;
+    auto it = fail_times.find(peer);
+    if (it == fail_times.end()) return false;
+    auto& times = it->second;
+    while (!times.empty() && now - times.front() > std::chrono::seconds(60)) times.pop_front();
+    if (times.empty()) { fail_times.erase(it); return false; }
+    return times.size() >= 10;
 }
 
-static void record_failure() {
+static void record_failure(const std::string& peer) {
     std::lock_guard<std::mutex> lock(fail_mutex);
-    fail_times.push_back(std::chrono::steady_clock::now());
+    if (fail_times.size() >= 256 && !fail_times.count(peer)) fail_times.erase(fail_times.begin());
+    fail_times[peer].push_back(std::chrono::steady_clock::now());
 }
 
 // ============================================================================
@@ -1953,9 +2176,14 @@ int main(int argc, char** argv) {
             };
             if (req.has_header("Origin")) { reject(403, "Browser requests not allowed"); return; }
             if (!host_allowed(req.get_header_value("Host"), st)) { reject(403, "Host not allowed"); return; }
-            if (too_many_failures()) { reject(429, "Too many failed attempts"); return; }
-            if (!is_authorized_mcp(req, st.token)) { record_failure(); reject(401, "Unauthorized"); return; }
-            if (req.get_header_value("Content-Type").rfind("application/json", 0) != 0) { reject(415, "Content-Type must be application/json"); return; }
+            if (too_many_failures(req.remote_addr)) { reject(429, "Too many failed attempts"); return; }
+            if (!is_authorized_mcp(req, st.token)) { record_failure(req.remote_addr); reject(401, "Unauthorized"); return; }
+            std::string content_type = req.get_header_value("Content-Type");
+            const size_t content_type_params = content_type.find(';');
+            if (content_type_params != std::string::npos) content_type.resize(content_type_params);
+            std::transform(content_type.begin(), content_type.end(), content_type.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (trim(content_type) != "application/json") { reject(415, "Content-Type must be application/json"); return; }
             try {
                 const json request = json::parse(req.body);
                 note_client(req, request);
