@@ -3,9 +3,9 @@
 `build.sh` is the Termux package recipe for Dibs.
 
 ## Before submitting
-1. Tag a release (`git tag v1.3.5 && git push origin v1.3.5`) and publish it on GitHub.
+1. Tag a release (`git tag v1.3.6 && git push origin v1.3.6`) and publish it on GitHub.
 2. Compute the checksum and put it into `TERMUX_PKG_SHA256`:
-   `curl -sL https://github.com/ahmedgbx7-droid/dibs/archive/refs/tags/v1.3.5.tar.gz | sha256sum`
+   `curl -sL https://github.com/ahmedgbx7-droid/dibs/archive/refs/tags/v1.3.6.tar.gz | sha256sum`
 3. Test the build with the Termux build environment (see the Termux wiki, "Building packages"):
    `./build-package.sh dibs`
 
