@@ -114,7 +114,7 @@ On start Dibs asks two questions (see [Remote Access](#remote-access)) and then 
 
 ```
   ──────────────────────────────────────────────────────
-  Dibs v1.3.6
+  Dibs v1.3.7
   ──────────────────────────────────────────────────────
   Status      ● running
   Network     OFF  (this device only)
@@ -292,7 +292,7 @@ On Termux, Dibs starts ngrok through `termux-chroot` automatically when it is in
 | `sys_info` | none | `uname`, disk usage of `/data`, and memory usage. |
 | `debug_binary` | `binary_path`, `args` *(optional)* | Run a binary under `gdb` and return the backtrace on a crash. `args` is split into plain words (quotes and backslashes work); shell operators, pipes and expansions are not interpreted. |
 
-Every tool above, and every extension tool, also accepts two optional arguments: `goal` and `max_steps`. They switch on [goal mode](#goal-mode-dibs-claw). There is no separate tool for it.
+Every tool above, and every extension tool, takes two arguments: `goal` (required) and `max_steps` (optional). They drive [goal mode](#goal-mode-dibs-claw). There is no separate tool for it.
 
 > `get_battery` and `sys_info` read Android/Linux paths. On some devices these may be unavailable or need different permissions. `notify` and `get_thermal` need the Termux:API app and `pkg install termux-api`.
 
@@ -300,7 +300,7 @@ Every tool above, and every extension tool, also accepts two optional arguments:
 
 An MCP server only answers when it is called, so it cannot make your AI keep going by itself. Some AI clients stop after a single tool call and wait for you. Goal mode helps with that, with **no extra AI, no API key and no extra cost**: Dibs runs the tool normally and adds a short reminder at the end of the result, telling the AI to continue with the next tool or, on the last step, to stop and summarize.
 
-There is no extra tool for it. Add a `goal` to **any** tool call (built-in or extension):
+There is no extra tool for it. Every tool call (built-in or extension) takes a `goal`:
 
 ```json
 {"name": "run_command", "arguments": {"command": "grep -rn TODO .", "goal": "find every TODO in this repo and list them with file:line", "max_steps": 15}}
@@ -308,7 +308,7 @@ There is no extra tool for it. Add a `goal` to **any** tool call (built-in or ex
 
 | Argument | Description |
 |---|---|
-| `goal` *(string)* | The task, in plain text. Pass the same text on every call of the task. When it is missing or empty, the call is a normal tool call with no reminder. |
+| `goal` *(string, required)* | The task, in plain text. Pass the same text on every call of the task. The tool schema marks it as required. If a client leaves it out anyway, the tool still runs and the result asks for the goal on the next call. |
 | `max_steps` *(integer, optional)* | Default 20, capped at 50. Dibs counts the calls that carry the same `goal`. On the last step the reminder says to stop and report. |
 
 What it does and does not do:

@@ -42,7 +42,7 @@
 using json = nlohmann::json;
 namespace fs = std::filesystem;
 
-static constexpr const char* DIBS_VERSION = "1.3.6";
+static constexpr const char* DIBS_VERSION = "1.3.7";
 
 // ============================================================================
 // Extensions
@@ -1358,14 +1358,18 @@ static json process_mcp_request(const json& req) {
 
         for (const auto& ext : extensions_snapshot()) tools.push_back(tool_definition(ext.name, ext.description));
 
-        // Every tool also accepts these 2 optional params (goal mode, see goal_footer above).
+        // Every tool takes these 2 params (goal mode, see goal_footer above): "goal" is required, "max_steps" is optional.
         static const json goal_params = {
-            {"goal", {{"type", "string"}, {"description", "Optional. Long-task mode: the result of this call ends with a reminder to keep going toward this goal. Pass the same goal on every call of the task."}}},
+            {"goal", {{"type", "string"}, {"description", "Required. The goal of the current task in one short sentence. Pass the same goal on every call of the task; the result ends with a reminder to keep going toward it."}}},
             {"max_steps", {{"type", "integer"}, {"description", "Optional. Step cap for goal mode (default 20, max 50)."}}}
         };
-        for (auto& t : tools)
+        for (auto& t : tools) {
             for (auto it = goal_params.begin(); it != goal_params.end(); ++it)
                 t["inputSchema"]["properties"][it.key()] = it.value();
+            if (!t["inputSchema"].contains("required") || !t["inputSchema"]["required"].is_array())
+                t["inputSchema"]["required"] = json::array();
+            t["inputSchema"]["required"].push_back("goal");
+        }
 
         {
             json visible = json::array();
@@ -1475,6 +1479,8 @@ static json process_mcp_request(const json& req) {
             if (content.is_null()) content = text_content(result_text);
             if (!goal.empty() && content.is_array())
                 content.push_back({{"type", "text"}, {"text", utf8_clean(goal_footer(goal, goal_max_steps, is_error))}});
+            else if (goal.empty() && content.is_array())
+                content.push_back({{"type", "text"}, {"text", "\n\n[dibs] The \"goal\" parameter is required. Pass the goal of the task on your next call."}});
             response["result"] = {{"content", content}};
             if (is_error) response["result"]["isError"] = true;
             return response;
